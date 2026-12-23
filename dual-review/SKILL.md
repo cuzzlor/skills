@@ -75,6 +75,8 @@ Each PR or branch has one page, and a run on new commits updates it. `render-rep
 - **With the `Artifact` tool:** `file_path: <cacheDir>/report.html`, the printed `title` and `description`, and `icon: "search"`. When `url` is set, pass it and omit `icon`.
 - **Otherwise, with `publish_files` from the `claude-artifacts` server:** `files: [{ as: "index.html", path: <page> }]` with the printed `page`, `title` and `icon: "search"`. When `url` is set, first call `get_artifact` with it, then pass the returned `slug`, `version` as `base_version`, and `read` as `shared_live` when it is not `owner`; omit `icon`.
 
+If the tool refuses the file because this session may not read its folder, do not copy the file elsewhere or send its content another way. Ask the user to run `/add-dir <repoRoot>`, with `repoRoot` from `meta.json`, and continue with steps 6 to 8. Publish and record the URL once they have added it; the page stays in the cache directory after the clean-up.
+
 If the page at `url` no longer exists or you cannot edit it, publish a new one. With neither tool, give the user the path of `page`. After publishing, record the URL:
 
 ```
@@ -117,6 +119,7 @@ Removes the detached worktree if one was created for a PR or remote branch. Alwa
 - **GPT review skipped with an authentication error (opencode).** opencode reads provider keys from `{env:NAME}` placeholders in its config. When such a variable is absent from the environment, `run-opencode.mjs` runs opencode through the user's shell with `~/.zshrc` (or `~/.bashrc`) sourced so the key is inherited. If it is still missing, the export lives somewhere that shell does not source — move it to `~/.zshenv` or export it before starting Claude Code.
 - **"could not resolve <branch>"** — the branch is neither local nor on `origin`; pass `origin/<name>` for another remote name, or a PR number.
 - **Findings at wrong lines.** Reviewers are told to use the request's gutter numbers; a finding whose line is not part of the diff is carried in the review body instead of being posted inline, never silently dropped.
+- **Publishing refused: only files this session is allowed to read can be attached.** The session was started outside the reviewed repository. Run `/add-dir <repo>`, or start Claude Code inside the repository.
 - **Pending review already exists.** GitHub allows one pending review per person on a PR, and the REST API cannot add comments to it. Submit or delete it on GitHub, then post again.
 - **Comparison with the previous run.** The page address and the findings of the last five runs are kept per PR or branch in `<git common dir>/dual-review/`, shared by all worktrees. Delete the target's file there to start fresh.
 - **Stale cache.** The cache key includes the head SHA (and base SHA for branch diffs), so new commits get a fresh directory automatically; `--force` reruns the models for the same commit.
