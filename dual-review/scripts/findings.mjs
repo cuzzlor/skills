@@ -20,17 +20,21 @@ function field(body, name) {
 }
 
 export function summaryText(markdown) {
-  return markdown.match(/^##\s+Summary\s*\n([\s\S]*?)(?=\n##\s|$)/m)?.[1]?.trim() ?? "";
+  return section(markdown, "Summary");
+}
+
+function section(markdown, name) {
+  return markdown.match(new RegExp(`^##\\s+${name}\\s*\\n([\\s\\S]*?)(?=^##\\s|(?![\\s\\S]))`, "m"))?.[1]?.trim() ?? "";
 }
 
 // A review that follows the output format. Prose without it is a model that stopped part way.
 export function isReview(markdown) {
-  const findings = markdown.match(/^##\s+Findings\s*\n([\s\S]*)/m)?.[1] ?? "";
+  const findings = section(markdown, "Findings");
   return /^###\s+Finding:/m.test(findings) || /No findings\b/i.test(findings);
 }
 
 export function parseFindings(markdown) {
-  return markdown
+  return section(markdown, "Findings")
     .split(/^###\s+Finding:\s*/m)
     .slice(1)
     .map((block) => {
@@ -42,6 +46,8 @@ export function parseFindings(markdown) {
         title: (title ?? "").trim(),
         severity: SEVERITIES.includes(severity) ? severity : "unclassified",
         source: SOURCES.includes(source) ? source : "unknown",
+        raisedAs: field(body, "Raised as").replaceAll("`", ""),
+        severityReason: field(body, "Severity reason"),
         location: field(body, "Location").replace(/^`+|`+$/g, "").trim(),
         impact: field(body, "Impact"),
         recommendation: field(body, "Recommendation"),
@@ -203,6 +209,7 @@ function main() {
   const result = {
     generatedAt: new Date().toISOString(),
     summary: summaryText(synthesis),
+    dropped: [...section(synthesis, "Dropped").matchAll(/^[-*]\s+(.+)$/gm)].map((match) => match[1].trim()),
     counts: {
       severity: count(findings, "severity", [...SEVERITIES, "unclassified"]),
       source: count(findings, "source", [...SOURCES, "unknown"]),

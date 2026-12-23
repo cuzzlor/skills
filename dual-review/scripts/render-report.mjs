@@ -161,10 +161,21 @@ const SOURCE_LABELS = {
   "gpt-only": "GPT only",
 };
 
+// Severities that the synthesis changed, such as "GPT major → minor. <reason>".
+function severityChangeHtml(finding) {
+  const changed = [...finding.raisedAs.matchAll(/(Claude|GPT)\W+(blocker|major|minor|nit)/gi)].filter(
+    ([, , raised]) => raised.toLowerCase() !== finding.severity,
+  );
+  if (changed.length === 0) return "";
+  const raised = changed.map(([, who, severity]) => `${who} ${severity.toLowerCase()}`).join(", ");
+  return `<dt>Severity</dt><dd>${esc(raised)} → ${esc(finding.severity)}${finding.severityReason ? `. ${inline(finding.severityReason)}` : ""}</dd>`;
+}
+
 function detailHtml(finding) {
   const rows = [
     finding.impact ? `<dt>Impact</dt><dd>${inline(finding.impact)}</dd>` : "",
     finding.recommendation ? `<dt>Fix</dt><dd>${inline(finding.recommendation)}</dd>` : "",
+    severityChangeHtml(finding),
   ].join("");
   return `${rows ? `<dl class="detail">${rows}</dl>` : ""}
 <button type="button" class="copy" data-prompt="${esc(fixPrompt(finding))}">Copy as prompt</button>`;
@@ -254,6 +265,10 @@ const alreadyRaisedHtml = alreadyRaised.length
   ? `<details><summary>Already raised on the PR <span class="count">${alreadyRaised.length}</span></summary><div class="details-body">${findingList(alreadyRaised)}</div></details>`
   : "";
 
+const droppedHtml = data.dropped.length
+  ? `<details><summary>Dropped by the synthesis <span class="count">${data.dropped.length}</span></summary><div class="details-body"><div class="md"><ul>${data.dropped.map((item) => `<li>${inline(item)}</li>`).join("")}</ul></div></div></details>`
+  : "";
+
 function reviewerDetails(label, reviewer, file) {
   if (!reviewer.present) {
     return `<details><summary>${esc(label)} <span class="count">skipped</span></summary><div class="details-body"><p class="md">${esc(reviewer.skipped?.reason ?? "The review did not run.")}</p></div></details>`;
@@ -292,6 +307,7 @@ ${sections}
 ${emptyState}
 <h2>Context</h2>
 ${alreadyRaisedHtml}
+${droppedHtml}
 ${rawReviews}
 ${filesHtml}
 <footer class="foot">Reviewed by ${reviewers}.<br>Run <code>${esc(rerun)}</code> to refresh both reviews.</footer>
