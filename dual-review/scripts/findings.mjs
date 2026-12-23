@@ -2,7 +2,10 @@
 // dual-review — parse synthesis.md (and the raw reviews) into findings.json, anchoring each
 // finding to a commentable diff line where possible.
 //
-//   findings.mjs <cacheDir>
+//   findings.mjs <cacheDir> [--allow-incomplete]
+//
+// Exits 1 when the synthesis does not follow the required format, so it can be written again.
+// --allow-incomplete reports the problems and carries on.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -18,6 +21,12 @@ function field(body, name) {
 
 export function summaryText(markdown) {
   return markdown.match(/^##\s+Summary\s*\n([\s\S]*?)(?=\n##\s|$)/m)?.[1]?.trim() ?? "";
+}
+
+// A review that follows the output format. Prose without it is a model that stopped part way.
+export function isReview(markdown) {
+  const findings = markdown.match(/^##\s+Findings\s*\n([\s\S]*)/m)?.[1] ?? "";
+  return /^###\s+Finding:/m.test(findings) || /No findings\b/i.test(findings);
 }
 
 export function parseFindings(markdown) {
@@ -40,8 +49,35 @@ export function parseFindings(markdown) {
     });
 }
 
-export function locate(location) {
-  const match = location.match(/^(.+?):(\d+)(?:-(\d+))?$/);
+function formatProblems(markdown) {
+  if (!isReview(markdown)) return ['no "## Findings" section with "### Finding:" blocks or "No findings."'];
+  return parseFindings(markdown).flatMap((finding) => {
+    const missing = [
+      finding.severity === "unclassified" && "Severity",
+      finding.source === "unknown" && "Source",
+      !finding.location && "Location",
+      !finding.impact && "Impact",
+      !finding.recommendation && "Recommendation",
+    ].filter(Boolean);
+    return missing.length ? [`"${finding.title}": missing or invalid ${missing.join(", ")}`] : [];
+  });
+}
+
+// A Location can name several places: `a.ts:1`, `b.ts:2-3`.
+export function locateAll(location) {
+  return location
+    .replaceAll("`", "")
+    .split(/\s*[,;]\s*|\s+and\s+/)
+    .map(locate)
+    .filter(Boolean);
+}
+
+export function formatLocation({ file, line, startLine }) {
+  return `${file}:${startLine ? `${startLine}-` : ""}${line}`;
+}
+
+function locate(location) {
+  const match = location.trim().match(/^(.+?):(\d+)(?:-(\d+))?$/);
   if (!match) return null;
   const startLine = Number(match[2]);
   const line = Number(match[3] ?? match[2]);
@@ -87,7 +123,7 @@ function previouslyPosted(located, priorComments) {
   );
 }
 
-function count(items, key, keys) {
+export function count(items, key, keys) {
   const result = Object.fromEntries(keys.map((k) => [k, 0]));
   for (const item of items) result[item[key]] = (result[item[key]] ?? 0) + 1;
   return result;
@@ -101,7 +137,7 @@ function reviewerSection(file, skippedFile) {
       present: true,
       skipped: null,
       summary: summaryText(markdown),
-      structured: findings.length > 0 || /No findings\./.test(markdown),
+      structured: isReview(markdown),
       findings,
     };
   }
@@ -128,6 +164,11 @@ function main() {
     process.exit(1);
   }
   const synthesis = fs.readFileSync(meta.paths.synthesis, "utf8");
+  const problems = formatProblems(synthesis);
+  if (problems.length > 0) {
+    console.error(`dual-review: ${meta.paths.synthesis} does not follow the required format:\n- ${problems.join("\n- ")}`);
+    if (!process.argv.includes("--allow-incomplete")) process.exit(1);
+  }
   const diff = fs.readFileSync(meta.paths.diff, "utf8");
   let priorComments = [];
   try {
@@ -136,8 +177,10 @@ function main() {
   const index = buildDiffIndex(diff);
 
   const findings = parseFindings(synthesis).map((finding) => {
-    const located = locate(finding.location);
-    const isAnchored = located !== null && anchored(located, index);
+    const locations = locateAll(finding.location);
+    const onDiff = locations.find((location) => anchored(location, index));
+    const located = onDiff ?? locations[0] ?? null;
+    const isAnchored = onDiff !== undefined;
     let bucket = "unanchored";
     let posted = false;
     if (finding.source === "already-raised") bucket = "already-raised";
@@ -150,6 +193,7 @@ function main() {
       file: located?.file ?? null,
       line: located?.line ?? null,
       startLine: located?.startLine ?? null,
+      otherLocations: locations.filter((location) => location !== located),
       anchored: isAnchored,
       previouslyPosted: posted,
       bucket,

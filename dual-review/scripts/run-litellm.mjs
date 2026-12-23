@@ -17,6 +17,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isReview } from "./findings.mjs";
 
 // Node's fetch ignores HTTPS_PROXY unless NODE_USE_ENV_PROXY is set at startup (Node >= 22.21).
 if ((process.env.HTTPS_PROXY || process.env.https_proxy) && !process.env.NODE_USE_ENV_PROXY) {
@@ -315,6 +316,7 @@ try {
     }
     finalText = (typeof message.content === "string" ? message.content : "").trim();
     if (!finalText) skip(choice?.finish_reason === "length" ? "the response was cut off at the output token limit" : "no final response");
+    if (!isReview(finalText)) skip("the final response is not a complete review");
     break;
   }
 } catch (error) {

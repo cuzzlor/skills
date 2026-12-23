@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { isReview } from "./findings.mjs";
 
 function usageExit() {
   console.error("usage: run-opencode.mjs <cacheDir> [--model <id>] [--timeout <minutes>] [--bin <opencode>]");
@@ -171,6 +172,7 @@ child.on("close", (code) => {
     const detail = eventError || stderr.trim().split("\n").slice(-5).join("\n") || (code === 0 ? "no final response" : `exit code ${code}`);
     skip(detail);
   }
+  if (!isReview(finalText)) skip(`the final response is not a complete review${eventError ? `; last error: ${eventError}` : ""}`);
   if (code !== 0) note(`opencode exited ${code}${eventError ? ` after: ${eventError}` : ""}; keeping the final response`);
   fs.writeFileSync(meta.paths.gpt, `${finalText}\n`);
   fs.writeFileSync(

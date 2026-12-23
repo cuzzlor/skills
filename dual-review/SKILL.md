@@ -62,7 +62,11 @@ node ${CLAUDE_SKILL_DIR}/scripts/findings.mjs <cacheDir>
 node ${CLAUDE_SKILL_DIR}/scripts/render-report.mjs <cacheDir>
 ```
 
-`findings.mjs` prints a compact summary (counts by severity and source, how many findings anchor to diff lines). `render-report.mjs` writes `report.html` and prints the artifact title and description to use.
+`findings.mjs` prints a compact summary (counts by severity and source, how many findings anchor to diff lines).
+
+If `findings.mjs` fails because the synthesis does not follow the required format, delete `synthesis.md` and repeat step 3 with the reported problems added to the prompt. If that synthesis was cached (`cached.synthesis`), start again from step 1 without `--force` instead: it reuses the cached reviews and restores the worktree. If the second synthesis also fails, run `findings.mjs` with `--allow-incomplete` and tell the user what is missing.
+
+`render-report.mjs` writes `report.html` and prints the artifact title and description to use.
 
 ## 5. Publish the artifact
 
