@@ -8,15 +8,15 @@
 // Writes <out>/inventory.json, <out>/candidates.md and <out>/digest.md, and prints digest.md.
 // --check re-runs the inventory and lint, then reports what changed since the first run.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { codeTokens, tokenize } from "./tokenize.mjs";
 
-const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MAX_BUFFER = 256 * 1024 * 1024;
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_CANDIDATE_LINES_PER_FILE = 400;
 
 const HELP = `pr-tidy gather — inventory the prose in this branch's changes.
@@ -34,7 +34,7 @@ Options:
                     (a pathspec is required; use '-- .' for the whole repository)
   --report-only     recorded in the inventory; tells the skill to report findings instead of editing
   --out <dir>       output directory (default: a per-repo directory under the OS temp dir)
-  --check           re-inventory, re-lint, and diff the working tree against the snapshot from the first run
+  --check           re-inventory, re-lint, and compare the code in the working tree with the snapshot from the first run
   --json            print inventory.json instead of digest.md
 
 Pathspec: git syntax. '*' also matches '/', so '*schema.graphql' matches at any depth; ':!dir' or ':(exclude)dir'
@@ -135,24 +135,27 @@ function treeFiles(cwd, pathspec) {
 
 function changedFiles(cwd, mergeBase, committed, pathspec) {
   const target = committed ? ["HEAD"] : [];
-  const out = run("git", ["diff", "--name-status", "-M", "--no-renames", mergeBase, ...target, "--", ...pathspec], { cwd }) ?? "";
+  const out = run("git", ["diff", "--name-status", "-z", "-M", mergeBase, ...target, "--", ...pathspec], { cwd }) ?? "";
   const files = new Map();
-  for (const line of out.split("\n")) {
-    if (!line) continue;
-    const [status, ...rest] = line.split("\t");
-    files.set(rest[rest.length - 1], { status: status[0] });
+  const fields = out.split("\0");
+  for (let i = 0; fields[i]; ) {
+    const status = fields[i++][0];
+    const from = fields[i++];
+    if (status === "R" || status === "C") files.set(fields[i++], { status, from });
+    else files.set(from, { status });
   }
-  if (!committed) {
-    const untracked = run("git", ["ls-files", "--others", "--exclude-standard", "--", ...pathspec], { cwd }) ?? "";
-    for (const file of untracked.split("\n")) if (file) files.set(file, { status: "A", untracked: true });
-  }
+  if (!committed) for (const file of untrackedFiles(cwd, pathspec)) files.set(file, { status: "A", untracked: true });
   return files;
 }
 
+function untrackedFiles(cwd, pathspec = []) {
+  return run("git", ["ls-files", "-z", "--others", "--exclude-standard", "--", ...pathspec], { cwd }).split("\0").filter(Boolean);
+}
+
 // Line numbers (in the new file) that the diff added or changed.
-function addedLines(cwd, mergeBase, committed, file) {
+function addedLines(cwd, mergeBase, committed, file, from) {
   const target = committed ? ["HEAD"] : [];
-  const out = run("git", ["diff", "-U0", "--no-color", mergeBase, ...target, "--", file], { cwd, allowFail: true }) ?? "";
+  const out = run("git", ["--literal-pathspecs", "diff", "-U0", "-M", "--no-color", "--no-ext-diff", mergeBase, ...target, "--", ...(from ? [from] : []), file], { cwd, allowFail: true }) ?? "";
   const lines = new Set();
   for (const line of out.split("\n")) {
     const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
@@ -181,6 +184,8 @@ function branchCommits(cwd, mergeBase) {
 
 const DOC_EXT = new Set([".md", ".mdx", ".markdown", ".rst", ".adoc", ".asciidoc", ".txt"]);
 const SCHEMA_EXT = new Set([".graphql", ".gql", ".graphqls", ".proto", ".prisma"]);
+// Text files that are configuration or data, not documentation.
+const NOT_DOC_PATTERN = /(^|\/)(requirements[^/]*|constraints|robots|CMakeLists|humans|ads|llms[^/]*)\.txt$|(^|\/)LICEN[CS]E[^/]*$/i;
 const UI_EXT = new Set([".tsx", ".jsx", ".vue", ".svelte", ".html", ".astro"]);
 const CODE_EXT = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".astro",
@@ -193,23 +198,6 @@ const OPENAPI_PATTERN = /(^|\/)(openapi|swagger|api-?spec)[^/]*\.(ya?ml|json)$/i
 const TEST_PATTERN = /(^|\/)(__tests__|__mocks__|test|tests|spec|fixtures?|e2e|cypress|playwright|storybook|stories)\/|\.(test|spec|stories|e2e|fixture)\.[cm]?[jt]sx?$/;
 const SKIP_PATTERN = /(^|\/)(node_modules|dist|build|coverage|\.next|\.turbo|generated|__generated__|__snapshots__)\/|\.(lock|snap|min\.js|map|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|pdf)$|(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|CHANGELOG\.md)$|\.generated\.|\.d\.ts$/;
 
-// Comment syntaxes by extension. `line` matches a line that is entirely a comment; `blockStart`/`blockEnd` delimit block comments.
-const HASH = { line: /^\s*#(?!!)/, blockStart: null, blockEnd: null };
-const C_LIKE = { line: /^\s*(\/\/|\*\/?|\/\*)/, blockStart: /\/\*/, blockEnd: /\*\//, tripleSlash: /^\s*\/\/\// };
-const PY = { line: /^\s*#/, blockStart: /^\s*[ru]?("""|''')/, blockEnd: /("""|''')\s*$/ };
-const SQL = { line: /^\s*(--|\/\*|\*)/, blockStart: /\/\*/, blockEnd: /\*\// };
-const HTML = { line: /^\s*<!--/, blockStart: /<!--/, blockEnd: /-->/ };
-const GRAPHQL = { line: /^\s*(#|"""|")/, blockStart: /"""/, blockEnd: /"""/ };
-const COMMENT_SYNTAX = {
-  ".ts": C_LIKE, ".tsx": C_LIKE, ".js": C_LIKE, ".jsx": C_LIKE, ".mjs": C_LIKE, ".cjs": C_LIKE, ".mts": C_LIKE, ".cts": C_LIKE,
-  ".java": C_LIKE, ".kt": C_LIKE, ".kts": C_LIKE, ".scala": C_LIKE, ".cs": C_LIKE, ".swift": C_LIKE, ".go": C_LIKE, ".rs": C_LIKE,
-  ".c": C_LIKE, ".h": C_LIKE, ".cc": C_LIKE, ".cpp": C_LIKE, ".hpp": C_LIKE, ".php": C_LIKE, ".css": C_LIKE, ".scss": C_LIKE, ".less": C_LIKE,
-  ".proto": C_LIKE, ".prisma": C_LIKE, ".bicep": C_LIKE, ".tf": HASH, ".hcl": HASH,
-  ".py": PY, ".rb": HASH, ".sh": HASH, ".bash": HASH, ".zsh": HASH, ".ps1": HASH, ".yaml": HASH, ".yml": HASH, ".toml": HASH, ".ini": HASH, ".cfg": HASH,
-  ".sql": SQL, ".html": HTML, ".vue": { ...C_LIKE, html: HTML }, ".svelte": { ...C_LIKE, html: HTML }, ".astro": { ...C_LIKE, html: HTML },
-  ".graphql": GRAPHQL, ".gql": GRAPHQL, ".graphqls": GRAPHQL,
-};
-
 // Code-first schema builders and decorators that carry public API descriptions.
 const SCHEMA_CODE_SIGNAL = /from\s+["'](graphql|@pothos\/|nexus|type-graphql|@nestjs\/graphql|@graphql-tools|graphql-compose|@apollo\/server|graphql-yoga|@graphql-yoga|grafast|postgraphile)|\bbuilder\.(objectType|queryType|mutationType|inputType|enumType|interfaceType|unionType|queryField|mutationField|objectRef)\(|\b(objectType|inputObjectType|enumType|extendType|makeSchema|mutationField|queryField)\(|new\s+GraphQL(Object|Input|Enum|Interface|Union|Scalar)Type\(|@(ObjectType|InputType|ArgsType|Resolver|Field|Query|Mutation)\(/;
 const INLINE_SCHEMA_PATTERN = /\b(description|deprecationReason|deprecated)\s*[:(]\s*["'`]|@Field\(|@ObjectType\(|@InputType\(|@ArgsType\(|\.description\(|summary:\s*["'`]|\/\*\*[^*]*@(summary|description)/;
@@ -218,14 +206,13 @@ const GQL_TEMPLATE_PATTERN = /\b(gql|graphql)`|#graphql/;
 const UI_PROP_PATTERN = /\b(label|title|placeholder|aria-label|ariaLabel|alt|helperText|description|tooltip|heading|subheading|caption|emptyText|emptyMessage|loadingText|confirmText|cancelText|successMessage|errorMessage|message|text)\s*[=:]\s*["'`{]/;
 const UI_CALL_PATTERN = /\b(toast|notify|notification|snackbar|alert|confirm|showMessage|setError|setStatus|t)\s*(\.\w+)?\(\s*["'`]/;
 const USER_ERROR_PATTERN = /\bnew\s+(GraphQLError|UserInputError|ForbiddenError|AuthenticationError|ValidationError|BadRequest\w*|NotFound\w*|Conflict\w*|Unprocessable\w*|HttpException|ApiError|UserError|DomainError)\s*\(\s*["'`]|\.(min|max|length|email|url|regex|refine|nonempty|required|invalid_type_error|message)\s*\([^)]*["'`][A-Z]/;
-const JSX_TEXT_PATTERN = />\s*[A-Z][^<>{}]{2,}\s*</;
 const TITLE_STRING_PATTERN = /["'`]([A-Z][a-z][^"'`]{2,}?(\s[^"'`]+){1,})["'`]/;
 
 function classifyFile(file) {
   const ext = path.extname(file).toLowerCase();
   const base = path.basename(file);
   const categories = new Set();
-  if (DOC_EXT.has(ext) || /^(README|CONTRIBUTING|CHANGELOG|LICENSE|SECURITY|ARCHITECTURE|DECISIONS?|ADR)/i.test(base) || /(^|\/)docs?\//.test(file)) categories.add("docs");
+  if (!NOT_DOC_PATTERN.test(file) && (DOC_EXT.has(ext) || (!ext && /^(README|CONTRIBUTING|CHANGELOG|SECURITY|ARCHITECTURE|DECISIONS?|ADR)/i.test(base)))) categories.add("docs");
   if (SCHEMA_EXT.has(ext) || OPENAPI_PATTERN.test(file) || /schema\.json$/.test(file)) categories.add("schema");
   if (I18N_PATTERN.test(file)) categories.add("ui");
   if (CODE_EXT.has(ext) && !categories.has("docs")) categories.add("code");
@@ -233,104 +220,95 @@ function classifyFile(file) {
   return { ext, categories };
 }
 
-// Extract prose-bearing lines from a file's content. Returns [{ line, kind, text }].
-function extractCandidates(file, content, inScope, { ext, categories }) {
+const SUPPRESSED_COMMENT = /^\s*(\/\/|#|\*|\/\*+|<!--)?\s*(eslint|prettier|ts-|@ts-|biome-|noqa|pylint|type:|istanbul|c8|v8|sourceMappingURL|SPDX|Copyright|\(c\)|©|region|endregion|pragma|TODO\(|FIXME\()/i;
+
+function isI18nResource(file) {
+  return I18N_PATTERN.test(file) && /\.(json|ya?ml|po|pot|resx|strings|xlf|xliff|arb)$/.test(file);
+}
+
+function tokenizeFile(file, content) {
+  return tokenize(content, path.extname(file).toLowerCase(), { allValues: isI18nResource(file) });
+}
+
+// Extract prose-bearing lines from a file's content. Returns [{ line, kind, text, prose }], where `text` is the whole
+// line and `prose` is the part of it that the lint reads.
+function extractCandidates(file, content, inScope, { categories }) {
   const lines = content.split("\n");
+  const found = categories.has("docs") ? docCandidates(lines) : sourceCandidates(file, content, lines, categories);
   const out = [];
-  const syntax = COMMENT_SYNTAX[ext];
-  let inBlock = false;
-  let blockEnd = null;
-  let inGqlTemplate = false;
+  for (const { line, kind, prose } of found) {
+    if (!inScope(line)) continue;
+    if (!/\p{L}{2,}/u.test(prose)) continue; // no words
+    if (kind !== "doc" && SUPPRESSED_COMMENT.test(prose)) continue;
+    const text = lines[line - 1];
+    out.push({ line, kind, text: text.length > 400 ? `${text.slice(0, 400)}…` : text, prose });
+  }
+  return out;
+}
+
+function docCandidates(lines) {
+  const out = [];
   let inFrontMatter = false;
   let inFence = false;
-  const isDoc = categories.has("docs");
-  const isSchemaFile = categories.has("schema");
-  const isI18n = I18N_PATTERN.test(file) && /\.(json|ya?ml|po|pot|resx|strings|xlf|xliff|arb)$/.test(file);
-  const isTest = TEST_PATTERN.test(file);
-  const schemaCode = !isDoc && !isSchemaFile && SCHEMA_CODE_SIGNAL.test(content);
-
-  for (let i = 0; i < lines.length; i++) {
-    const text = lines[i];
-    const n = i + 1;
+  lines.forEach((text, i) => {
     const trimmed = text.trim();
-    let kind = null;
+    if (i === 0 && trimmed === "---") { inFrontMatter = true; return; }
+    if (inFrontMatter) { if (trimmed === "---") inFrontMatter = false; return; }
+    if (/^(```|~~~)/.test(trimmed)) { inFence = !inFence; return; }
+    if (inFence || !trimmed) return;
+    if (/^\|[\s:-|]+\|$/.test(trimmed)) return; // table separator
+    if (/^<!--.*-->$/.test(trimmed)) return;
+    out.push({ line: i + 1, kind: "doc", prose: text });
+  });
+  return out;
+}
 
-    if (isDoc) {
-      if (n === 1 && trimmed === "---") { inFrontMatter = true; continue; }
-      if (inFrontMatter) { if (trimmed === "---") inFrontMatter = false; continue; }
-      if (/^(```|~~~)/.test(trimmed)) { inFence = !inFence; continue; }
-      if (inFence || !trimmed) continue;
-      if (/^\|[\s:-|]+\|$/.test(trimmed)) continue; // table separator
-      if (/^<!--.*-->$/.test(trimmed)) continue;
-      kind = "doc";
-    } else if (isSchemaFile && GRAPHQL === syntax) {
-      const quotes = (text.match(/"""/g) || []).length;
-      if (inBlock) {
-        kind = "schema-description";
-        if (quotes % 2 === 1) inBlock = false;
-      } else if (quotes % 2 === 1) {
-        inBlock = true;
-        kind = trimmed === '"""' ? null : "schema-description";
-      } else if (quotes >= 2 || /^\s*"[^"]*"\s*$/.test(text)) {
-        kind = "schema-description";
-      } else if (/^\s*#/.test(text)) {
-        kind = "comment";
-      } else if (/@deprecated\s*\(\s*reason\s*:/.test(text)) {
-        kind = "schema-description";
-      }
-    } else if (isSchemaFile) {
-      // OpenAPI / JSON schema / proto / prisma: descriptions, summaries, titles and doc comments.
-      if (/^\s*"?(description|summary|title|x-\w+-description)"?\s*:/.test(text) || /^\s*-?\s*(description|summary):/.test(text)) kind = "schema-description";
-      else if (syntax && (syntax.line.test(text) || (syntax.tripleSlash && syntax.tripleSlash.test(text)))) kind = "comment";
-    } else if (isI18n) {
-      if (/^\s*"[^"]+"\s*:\s*"/.test(text) || /^\s*msgstr\s+"/.test(text) || /<value>/.test(text) || /^\s*[\w.-]+\s*:\s*["']?[A-Za-z]/.test(text)) kind = "ui-text";
-    } else if (syntax) {
-      // Block comments
-      if (inBlock) {
-        kind = "comment";
-        if (blockEnd && blockEnd.test(text)) { inBlock = false; blockEnd = null; }
-      } else if (syntax.blockStart && syntax.blockStart.test(text) && !(syntax.blockEnd && syntax.blockEnd.test(text.slice(text.search(syntax.blockStart) + 2)))) {
-        // A block that opens on this line and does not close on the same line.
-        inBlock = true;
-        blockEnd = syntax.blockEnd;
-        kind = "comment";
-      } else if (syntax.html && syntax.html.blockStart.test(text) && !syntax.html.blockEnd.test(text)) {
-        inBlock = true;
-        blockEnd = syntax.html.blockEnd;
-        kind = "comment";
-      } else if (syntax.line.test(text) || (syntax.html && syntax.html.line.test(text))) {
-        kind = "comment";
-      } else if (/\/\*.*\*\//.test(text) && !/["'`].*\/\*.*["'`]/.test(text)) {
-        kind = "comment-inline";
-      } else if (/\s\/\/\s/.test(text) && !/["'`][^"'`]*\/\/[^"'`]*["'`]/.test(text)) {
-        kind = "comment-inline";
-      }
+function sourceCandidates(file, content, lines, categories) {
+  const spans = tokenizeFile(file, content);
+  if (!spans) return [];
+  const i18n = isI18nResource(file);
+  const schemaFile = categories.has("schema");
+  const schemaCode = !schemaFile && SCHEMA_CODE_SIGNAL.test(content);
+  const ui = categories.has("ui") && !TEST_PATTERN.test(file);
+  const isTest = TEST_PATTERN.test(file);
 
-      // Embedded GraphQL SDL in template literals.
-      if (!kind) {
-        if (inGqlTemplate) {
-          if (/^\s*"""|"""\s*$|^\s*"[^"]*"\s*$/.test(text)) kind = "schema-description";
-          else if (/^\s*#/.test(text)) kind = "comment";
-          if (/`/.test(text)) inGqlTemplate = false;
-        } else if (GQL_TEMPLATE_PATTERN.test(text) && (text.match(/`/g) || []).length % 2 === 1) {
-          inGqlTemplate = true;
-        }
-      }
+  const starts = [0];
+  for (let i = 0; i < content.length; i++) if (content[i] === "\n") starts.push(i + 1);
+  // For each line, the prose of each kind, and the line with comments blanked out for the pattern-based guesses.
+  const byLine = lines.map(() => ({ kinds: new Map(), hasString: false }));
+  const visible = [...lines];
+  let line = 0;
+  for (const span of spans) {
+    while (line + 1 < starts.length && starts[line + 1] <= span.start) line++;
+    const inline = span.type === "comment" && lines[line].slice(0, span.start - starts[line]).trim() !== "";
+    for (let n = line; n < lines.length && starts[n] < span.end; n++) {
+      const from = Math.max(0, span.start - starts[n]);
+      const to = Math.min(lines[n].length, span.end - starts[n]);
+      let kind = null;
+      if (span.type === "comment") kind = inline ? "comment-inline" : "comment";
+      else if (span.type === "doc") kind = path.extname(file) === ".py" ? "comment" : "schema-description";
+      else if (span.lang === "graphql" || (schemaFile && !i18n)) kind = span.prose ? "schema-description" : null;
+      else if (i18n && (span.keyed || span.type === "text")) kind = "ui-text";
+      else if (span.type === "text" && !isTest) kind = "ui-text";
+      const entry = byLine[n];
+      if (span.type === "string") entry.hasString = true;
+      if (kind) entry.kinds.set(kind, [entry.kinds.get(kind), lines[n].slice(from, to)].filter(Boolean).join(" "));
+      if (span.type === "comment" || span.type === "doc") visible[n] = visible[n].slice(0, from) + " ".repeat(Math.max(0, to - from)) + visible[n].slice(to);
+    }
+  }
 
-      if (!kind && schemaCode && INLINE_SCHEMA_PATTERN.test(text)) kind = "schema-description";
-      if (!kind && !isTest) {
-        if (categories.has("ui") && (JSX_TEXT_PATTERN.test(text) || UI_PROP_PATTERN.test(text))) kind = "ui-text";
-        else if (USER_ERROR_PATTERN.test(text) || UI_CALL_PATTERN.test(text)) kind = "ui-text";
-        else if (categories.has("ui") && TITLE_STRING_PATTERN.test(text) && !/^\s*(import|export|from|require|console\.|log)/.test(trimmed)) kind = "ui-text?";
+  const out = [];
+  byLine.forEach(({ kinds, hasString }, i) => {
+    const text = visible[i];
+    if (hasString && !schemaFile && !i18n) {
+      if (schemaCode && INLINE_SCHEMA_PATTERN.test(text)) kinds.set("schema-description", text);
+      else if (!isTest && !kinds.has("ui-text")) {
+        if ((ui && UI_PROP_PATTERN.test(text)) || USER_ERROR_PATTERN.test(text) || UI_CALL_PATTERN.test(text)) kinds.set("ui-text", text);
+        else if (ui && TITLE_STRING_PATTERN.test(text) && !/^\s*(import|export|from|require|console\.|log)/.test(text)) kinds.set("ui-text?", text);
       }
     }
-
-    if (!kind) continue;
-    if (!inScope(n)) continue;
-    if (!/[A-Za-z]{2,}/.test(text)) continue; // no words
-    if (/^\s*(\/\/|#|\*|\/\*+|<!--)?\s*(eslint|prettier|ts-|@ts-|biome-|noqa|pylint|type:|istanbul|c8|v8|sourceMappingURL|SPDX|Copyright|\(c\)|©|region|endregion|pragma|TODO\(|FIXME\()/i.test(text)) continue;
-    out.push({ line: n, kind, text: text.length > 400 ? `${text.slice(0, 400)}…` : text });
-  }
+    for (const [kind, prose] of kinds) out.push({ line: i + 1, kind, prose });
+  });
   return out;
 }
 
@@ -383,7 +361,7 @@ function lintCandidate(candidate) {
   const hits = [];
   for (const [name, pattern] of TELLS) {
     if (!applicable.has(name)) continue;
-    const m = pattern.exec(candidate.text);
+    const m = pattern.exec(candidate.prose);
     if (m) hits.push({ tell: name, match: m[0].length > 60 ? `${m[0].slice(0, 60)}…` : m[0] });
   }
   return hits;
@@ -403,7 +381,7 @@ function readWorkingFile(cwd, file, committed) {
   const abs = path.join(cwd, file);
   if (!fs.existsSync(abs)) return null;
   const stat = fs.statSync(abs);
-  if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return null;
+  if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null;
   const buf = fs.readFileSync(abs);
   if (buf.subarray(0, 8000).includes(0)) return null; // binary
   return buf.toString("utf8");
@@ -411,11 +389,12 @@ function readWorkingFile(cwd, file, committed) {
 
 function buildInventory(cwd, opts, previous) {
   const base = opts.base ?? previous?.base ?? null;
-  const baseRef = resolveBase(cwd, base);
+  const baseRef = previous ? base : resolveBase(cwd, base);
   const head = run("git", ["rev-parse", "HEAD"], { cwd }).trim();
-  const mergeBase = run("git", ["merge-base", baseRef, "HEAD"], { cwd, allowFail: true })?.trim() ?? head;
+  const mergeBase = previous?.mergeBase ?? run("git", ["merge-base", baseRef, "HEAD"], { cwd, allowFail: true })?.trim() ?? head;
   const branch = run("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd }).trim();
-  const committed = opts.committed || previous?.committed || false;
+  // Edits land in the working tree, so the second inventory reads it even when the first read HEAD.
+  const committed = !previous && opts.committed;
   const all = opts.all || previous?.all || false;
   const wholeFiles = all || opts.wholeFiles || previous?.wholeFiles || false;
   const pathspec = opts.pathspec.length ? opts.pathspec : previous?.pathspec ?? [];
@@ -423,13 +402,15 @@ function buildInventory(cwd, opts, previous) {
   const files = [];
   let skipped = 0;
   const selected = all ? treeFiles(cwd, pathspec) : changedFiles(cwd, mergeBase, committed, pathspec);
+  const known = previous?.committed ? new Set(previous.files.map((f) => f.file)) : null;
   for (const [file, meta] of selected) {
+    if (known && !known.has(file)) continue;
     if (meta.status === "D") continue;
     if (SKIP_PATTERN.test(file)) { skipped++; continue; }
     const classification = classifyFile(file);
     const content = readWorkingFile(cwd, file, committed && !all);
     if (content === null) { skipped++; continue; }
-    const added = meta.untracked || wholeFiles ? null : addedLines(cwd, mergeBase, committed, file);
+    const added = meta.untracked || wholeFiles ? null : addedLines(cwd, mergeBase, committed, file, meta.from);
     const inScope = added ? (n) => added.has(n) : () => true;
     let candidates = extractCandidates(file, content, inScope, classification);
     let truncated = false;
@@ -469,16 +450,31 @@ function buildInventory(cwd, opts, previous) {
   };
 }
 
+// Records the state before any edit: HEAD, plus a blob for each file that differs from it or is untracked. The blobs go
+// into the object database without a ref, so git removes them later.
 function snapshot(cwd) {
-  // A commit object of the current index + working tree (tracked files), without touching refs.
-  const sha = run("git", ["stash", "create"], { cwd, allowFail: true })?.trim();
-  const untracked = (run("git", ["ls-files", "--others", "--exclude-standard"], { cwd }) ?? "").split("\n").filter(Boolean);
-  const untrackedHashes = {};
-  for (const file of untracked) {
-    const abs = path.join(cwd, file);
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) untrackedHashes[file] = createHash("sha1").update(fs.readFileSync(abs)).digest("hex");
+  const head = run("git", ["rev-parse", "HEAD"], { cwd }).trim();
+  const blobs = {};
+  const present = [];
+  for (const file of [...differingFiles(cwd, head), ...untrackedFiles(cwd)]) {
+    const stat = fs.statSync(path.join(cwd, file), { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.size <= MAX_FILE_BYTES) present.push(file);
+    else blobs[file] = null;
   }
-  return { sha: sha || run("git", ["rev-parse", "HEAD"], { cwd }).trim(), untrackedHashes };
+  if (present.length) {
+    const shas = run("git", ["hash-object", "-w", "--no-filters", "--stdin-paths"], { cwd, input: present.join("\n") + "\n" }).trim().split("\n");
+    present.forEach((file, i) => { blobs[file] = shas[i]; });
+  }
+  return { head, blobs };
+}
+
+function differingFiles(cwd, ref) {
+  return run("git", ["diff", "--name-only", "--no-renames", "-z", ref, "--"], { cwd }).split("\0").filter(Boolean);
+}
+
+function snapshotContent(cwd, snap, file) {
+  if (file in snap.blobs) return snap.blobs[file] && run("git", ["cat-file", "blob", snap.blobs[file]], { cwd, allowFail: true });
+  return run("git", ["show", `${snap.head}:${file}`], { cwd, allowFail: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -564,21 +560,75 @@ function renderCandidates(inv) {
 // ---------------------------------------------------------------------------
 // Check mode
 
-const GRAPHQL_STRUCTURE = /^\s*(type|input|enum|interface|union|scalar|extend|directive|schema|query|mutation|subscription|fragment)\b|^\s*[A-Za-z_]\w*\s*[(:]|^\s*[{}]|^\s*@|^\s*"""|^\s*#|[{}]\s*$/;
+const PLACEHOLDER = /\{\{?\s*[\w.]+\s*(?=[,}])|%(?:\(\w+\))?[sdif@]|\$\w+/g;
+const clip = (t, max = 150) => (t.length > max ? `${t.slice(0, max)}…` : t);
 
-// The line with string-literal contents and comment text blanked out: what must not change when only prose is edited.
-function skeleton(file, text) {
-  const { ext } = classifyFile(file);
-  const syntax = COMMENT_SYNTAX[ext];
-  // In SDL, a line that is not a definition, field, brace, directive or comment is description text.
-  if (syntax === GRAPHQL && !GRAPHQL_STRUCTURE.test(text)) return "";
-  let s = text;
-  s = s.replace(/"""[\s\S]*?"""|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`/g, (m) => m[0] + m[0]);
-  if (syntax === HASH || syntax === PY) s = s.replace(/(^|\s)#.*$/, "$1#");
-  else if (syntax === SQL) s = s.replace(/--.*$/, "--");
-  if (syntax && syntax !== HASH && syntax !== PY) s = s.replace(/\/\/.*$/, "//").replace(/\/\*[\s\S]*?\*\//g, "/**/").replace(/^\s*\*.*$/, "*");
-  s = s.replace(/<!--[\s\S]*?-->/g, "<!---->").replace(/>[^<>{}]+</g, "><");
-  return s.trim();
+// Files whose content differs from the snapshot, with both versions. `null` means the file does not exist.
+function editedFiles(cwd, snap) {
+  const names = new Set([...differingFiles(cwd, snap.head), ...untrackedFiles(cwd), ...Object.keys(snap.blobs)]);
+  const edited = [];
+  for (const file of [...names].sort()) {
+    if (snap.blobs[file] === null && fs.existsSync(path.join(cwd, file))) continue; // too large, or not a regular file
+    const before = snapshotContent(cwd, snap, file)?.replace(/\r\n/g, "\n") ?? null;
+    const after = readWorkingFile(cwd, file, false)?.replace(/\r\n/g, "\n") ?? null;
+    if (before !== after) edited.push({ file, before, after });
+  }
+  return edited;
+}
+
+// Hunks between two lists of single-line values, as [startA, countA, startB, countB] with zero-based starts.
+function diffLists(dir, a, b) {
+  const paths = ["before", "after"].map((name) => path.join(dir, `check.${name}.tmp`));
+  fs.writeFileSync(paths[0], a.map((t) => `${t}\n`).join(""));
+  fs.writeFileSync(paths[1], b.map((t) => `${t}\n`).join(""));
+  const result = spawnSync("git", ["diff", "--no-index", "--text", "-U0", "--no-color", "--no-ext-diff", "--", ...paths], { encoding: "utf8", maxBuffer: MAX_BUFFER });
+  for (const p of paths) fs.rmSync(p, { force: true });
+  if (result.status !== 0 && result.status !== 1) fail(`git diff --no-index failed: ${result.stderr || result.error}`);
+  const hunks = [];
+  for (const m of result.stdout.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const [countA, countB] = [Number(m[2] ?? 1), Number(m[4] ?? 1)];
+    hunks.push([Number(m[1]) - (countA ? 1 : 0), countA, Number(m[3]) - (countB ? 1 : 0), countB]);
+  }
+  return hunks;
+}
+
+// Compares two versions of a file. Returns null when the file type has no tokenizer.
+function compareCode(dir, { file, before, after }) {
+  const ext = path.extname(file).toLowerCase();
+  const versions = [before, after].map((source) => {
+    const spans = tokenizeFile(file, source);
+    return spans && { source, lines: source.split("\n"), spans, tokens: codeTokens(source, spans, ext) };
+  });
+  if (!versions[0]) return null;
+
+  const code = [];
+  const same = versions[0].tokens.length === versions[1].tokens.length && versions[0].tokens.every((t, i) => t.token === versions[1].tokens[i].token);
+  if (!same) {
+    for (const [startA, countA, startB, countB] of diffLists(dir, ...versions.map((v) => v.tokens.map((t) => t.token)))) {
+      for (const [sign, version, start, count] of [["-", versions[0], startA, countA], ["+", versions[1], startB, countB]]) {
+        for (const n of new Set(version.tokens.slice(start, start + count).map((t) => t.line))) {
+          const entry = `${sign} ${file}:${n}: ${clip(version.lines[n - 1].trim())}`;
+          if (!code.includes(entry)) code.push(entry);
+        }
+      }
+    }
+  }
+
+  const [was, now] = versions.map((v) => v.spans.filter((s) => s.type === "string").map((s) => ({
+    value: v.source.slice(s.start, s.end),
+    line: v.source.slice(0, s.start).split("\n").length,
+  })));
+  const strings = [];
+  const show = (value) => clip(value.replace(/\s*\n\s*/g, " "), 100);
+  const pairs = was.length === now.length
+    ? was.map((s, i) => [s, now[i]]).filter(([a, b]) => a.value !== b.value)
+    : diffLists(dir, ...[was, now].map((list) => list.map((s) => JSON.stringify(s.value)))).flatMap(([startA, countA, startB, countB]) =>
+        Array.from({ length: Math.max(countA, countB) }, (_, i) => [i < countA ? was[startA + i] : null, i < countB ? now[startB + i] : null]));
+  for (const [a, b] of pairs) {
+    const placeholders = [a, b].map((s) => (s?.value.match(PLACEHOLDER) ?? []).map((p) => p.replace(/\s/g, "")).sort().join());
+    strings.push(`${file}:${(b ?? a).line}: ${a ? show(a.value) : "(none)"} → ${b ? show(b.value) : "(removed)"}${a && b && placeholders[0] !== placeholders[1] ? "  [PLACEHOLDERS CHANGED]" : ""}`);
+  }
+  return { code, strings };
 }
 
 function renderCheck(cwd, before, after, dir) {
@@ -590,68 +640,41 @@ function renderCheck(cwd, before, after, dir) {
   lines.push(`- Prose lines: ${beforeLines} → ${afterLines}`);
   lines.push(`- Lint hits: ${beforeHits} → ${afterHits}`);
 
-  // What the tidy pass changed since the snapshot.
-  const snap = before.snapshot;
-  const stat = run("git", ["diff", "--stat", snap.sha, "--"], { cwd, allowFail: true }) ?? "";
-  const numstat = run("git", ["diff", "--numstat", snap.sha, "--"], { cwd, allowFail: true }) ?? "";
-  const touched = numstat.split("\n").filter(Boolean).map((l) => l.split("\t")[2]);
-  const untrackedNow = (run("git", ["ls-files", "--others", "--exclude-standard"], { cwd }) ?? "").split("\n").filter(Boolean);
-  const untrackedChanged = untrackedNow.filter((f) => {
-    const abs = path.join(cwd, f);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return false;
-    const h = createHash("sha1").update(fs.readFileSync(abs)).digest("hex");
-    return snap.untrackedHashes[f] !== h;
-  });
-  lines.push(`- Files edited by the tidy pass: ${touched.length + untrackedChanged.length}`);
+  const edited = editedFiles(cwd, before.snapshot);
+  lines.push(`- Files edited since the first run: ${edited.length}`);
   lines.push("");
-  if (stat.trim()) { lines.push("```"); lines.push(stat.trimEnd()); lines.push("```"); lines.push(""); }
-  if (untrackedChanged.length) lines.push(`Untracked files edited: ${untrackedChanged.map((f) => `\`${f}\``).join(", ")}`, "");
-
-  // Hunks the tidy pass changed where the code skeleton (everything outside strings and comments) changed too.
-  const suspicious = [];
-  const patch = run("git", ["diff", "-U0", "--no-color", snap.sha, "--"], { cwd, allowFail: true }) ?? "";
-  const DELIMITER = /^(\*\/|\/\*\*?|\*|"""|'''|-->|<!--|#|\/\/)?$/;
-  const clip = (t) => (t.length > 150 ? t.slice(0, 150) + "…" : t);
-  let file = null;
-  let removed = [];
-  let added = [];
-  const flush = () => {
-    if (file && (removed.length || added.length)) {
-      const { ext, categories } = classifyFile(file);
-      const isCode = CODE_EXT.has(ext) && !categories.has("docs") && ext !== ".json" && !I18N_PATTERN.test(file);
-      if (isCode) {
-        const before = removed.map((t) => skeleton(file, t)).filter((t) => t && !DELIMITER.test(t));
-        const after = added.map((t) => skeleton(file, t)).filter((t) => t && !DELIMITER.test(t));
-        const changed = before.some((t) => !after.includes(t)) || after.some((t) => !before.includes(t));
-        if (changed) {
-          for (const t of removed) suspicious.push(file + ": -" + clip(t));
-          for (const t of added) suspicious.push(file + ": +" + clip(t));
-        }
-      }
+  const code = [];
+  const strings = [];
+  const unchecked = [];
+  for (const entry of edited) {
+    if (entry.before === null || entry.after === null) {
+      // A side is null when the file does not exist, or is binary or over the size limit.
+      const exists = fs.existsSync(path.join(cwd, entry.file));
+      if (entry.before === null) code.push(`+ ${entry.file}: file created`);
+      else if (!exists) code.push(`- ${entry.file}: file deleted`);
+      else unchecked.push(entry.file);
+      continue;
     }
-    removed = [];
-    added = [];
+    const result = compareCode(dir, entry);
+    if (!result) unchecked.push(entry.file);
+    else {
+      code.push(...result.code);
+      strings.push(...result.strings);
+    }
+  }
+  const section = (title, note, entries, max, fence) => {
+    if (!entries.length) return;
+    lines.push(`## ${title} (${entries.length})`, "", note, "");
+    if (fence) lines.push("```" + fence);
+    for (const entry of entries.slice(0, max)) lines.push(fence ? entry : `- ${entry}`);
+    if (entries.length > max) lines.push(`${fence ? "" : "- "}… ${entries.length - max} more`);
+    if (fence) lines.push("```");
+    lines.push("");
   };
-  for (const line of patch.split("\n")) {
-    const fm = /^\+\+\+ b\/(.+)$/.exec(line);
-    if (fm) { flush(); file = fm[1]; continue; }
-    if (/^@@ /.test(line)) { flush(); continue; }
-    if (!file || /^(\+\+\+|---|diff |index )/.test(line)) continue;
-    if (line[0] === "-") removed.push(line.slice(1));
-    else if (line[0] === "+") added.push(line.slice(1));
-  }
-  flush();
-  if (suspicious.length) {
-    lines.push("## Changed hunks where code outside strings and comments also changed (" + suspicious.length + " lines)");
-    lines.push("");
-    lines.push("Confirm each is intentional (for example a re-wrapped string literal); revert anything that changed code.");
-    lines.push("");
-    lines.push("```diff");
-    for (const t of suspicious.slice(0, 80)) lines.push(t);
-    if (suspicious.length > 80) lines.push("… " + (suspicious.length - 80) + " more");
-    lines.push("```");
-    lines.push("");
-  }
+  section("Files edited", "Confirm that this list matches what you intended.", edited.map((e) => `\`${e.file}\``), 200);
+  section("Code changes", "Code outside strings and comments changed on these lines. Revert each one unless it is a re-wrapped string literal.", code, 80, "diff");
+  section("String edits", "Confirm that each string is prose, not an identifier, key or value that code reads.", strings, 120);
+  section("Not checked for code changes", "The check does not read code in these files. Review their diff, including fenced code blocks.", unchecked.map((f) => `\`${f}\``), 200);
 
   const remaining = [];
   for (const f of after.files) for (const c of f.candidates) if (c.hits.length) remaining.push(`${f.file}:${c.line} [${KIND_LABEL[c.kind] ?? c.kind}] ${c.hits.map((h) => `${h.tell}: "${h.match}"`).join("; ")}`);

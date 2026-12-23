@@ -95,11 +95,13 @@ Apply `references/ui-text.md` to each `ui text` candidate. `ui text?` is a weak 
 node ${CLAUDE_SKILL_DIR}/scripts/gather.mjs --check --out <dir>
 ```
 
-It re-inventories, re-lints, and diffs the working tree against the snapshot from step 1. Read its three sections:
+It re-inventories, re-lints, and compares the code in each edited file with the snapshot from step 1, untracked files included. Read each section it prints:
 
-- **Changed hunks where code also changed.** Each is a possible accidental edit to code. Open each one. Revert anything that changed code; keep only deliberate string edits.
+- **Files edited.** Confirm that this list matches what you intended.
+- **Code changes.** Code outside comments, descriptions, markup text and strings changed on these lines. Import paths, object keys, i18n keys and schema names count as code. Revert each one unless it is a string literal that you re-wrapped.
+- **String edits.** Each edited string, before and after. Confirm that each is prose, not a value that code reads. `[PLACEHOLDERS CHANGED]` marks a string whose interpolation tokens differ; restore them.
+- **Not checked for code changes.** Files the check cannot read as code, including all Markdown. Review their diff, including fenced code blocks.
 - **Remaining lint hits.** Each is a false positive or unfinished work. Fix the unfinished ones. For the rest, be able to say why in one clause.
-- **Files edited.** Confirm this list matches what you intended.
 
 Then run the project's cheap checks that cover the files you edited: a Markdown formatter (Prettier, oxfmt, dprint), a schema validator or codegen such as `npm run gql:generate`, a type check. Use the commands the project's `CLAUDE.md` or `package.json` names. Report their result. Do not skip a failing one.
 
