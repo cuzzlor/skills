@@ -10,6 +10,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { count, formatLocation, POSTED_MARKER, SEVERITIES } from "./findings.mjs";
+import { readState, writeState } from "./state.mjs";
 
 const argv = process.argv.slice(2);
 const cacheDir = argv[0] && !argv[0].startsWith("-") ? path.resolve(argv[0]) : null;
@@ -175,6 +176,13 @@ if (candidates.length > 0 || submit) {
 const posted = review ? candidates.length : 0;
 if (review) for (const { finding } of candidates) console.log(`Posted ${finding.file}:${finding.line}`);
 console.log(`Posted ${posted} line comment(s), ${failed} failed, ${skipped.length} skipped as already raised.`);
+
+// A later run on new commits does not post these again while they stay open.
+if (review) {
+  const target = readState(meta.paths.state);
+  for (const finding of target.runs.find((run) => run.key === meta.cacheKey)?.findings ?? []) finding.posted = true;
+  writeState(meta.paths.state, target);
+}
 
 let state = "pending";
 const reviewUrl = review?.html_url ?? null;

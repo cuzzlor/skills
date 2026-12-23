@@ -13,7 +13,7 @@ ln -s ~/dev/skills/pr-tidy ~/.claude/skills/pr-tidy
 
 `/dual-review [pr | url | branch] [--base <ref>] [--working-tree] [--model <provider/model>] [--backend opencode|litellm] [--post] [--force]`
 
-Two independent code reviews — a Claude subagent and a GPT model — over a PR, a remote branch, or the current branch's diff, run concurrently and consolidated into one severity-calibrated review. Output is a Claude artifact; in PR mode the findings can also be posted as line comments.
+Two independent code reviews — a Claude subagent and a GPT model — over a PR, a remote branch, or the current branch's diff, run concurrently and consolidated into one severity-calibrated review. Output is a Claude artifact; in PR mode the findings can also be posted as line comments. A run on new commits updates the same page and shows which findings are new, still open and closed.
 
 Requires Node ≥ 22, `git` and an authenticated `gh`. The GitHub calls use the REST API only. The GPT review has two backends:
 

@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { previousRun, readState } from "./state.mjs";
 
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CACHE_DIRNAME = ".dual-review";
@@ -578,6 +579,29 @@ function cacheKey(context) {
   return `${safe(context.headRef)}-${head7}-from-${safe(context.baseRef)}-${context.baseSha.slice(0, 7)}`;
 }
 
+// Stays the same when the target gets new commits, unlike the cache key.
+function targetKey(context) {
+  const target =
+    context.mode === "pr"
+      ? `pr-${context.prNumber}`
+      : `${safe(context.headRef)}-from-${safe(context.baseRef)}${context.mode === "working-tree" ? "-wt" : ""}`;
+  return `${safe(context.repo ?? "local")}--${target}`;
+}
+
+function previousFindings(run) {
+  const blocks = run.findings.map((finding) =>
+    [
+      `### Finding: ${finding.title}`,
+      `- Severity: ${finding.severity}`,
+      `- Source: ${finding.source}`,
+      `- Location: ${finding.location}`,
+      `- Impact: ${finding.impact}`,
+      `- Recommendation: ${finding.recommendation}`,
+    ].join("\n"),
+  );
+  return `# Findings of the previous run, at ${run.headSha}\n\n${blocks.join("\n\n")}\n`;
+}
+
 function ensureExcluded(info) {
   const excludeFile = path.join(info.commonDir, "info", "exclude");
   let current = "";
@@ -686,17 +710,29 @@ function main() {
       synthesis: "synthesis.md",
       findings: "findings.json",
       report: "report.html",
-      artifact: "artifact.json",
+      previous: "previous.json",
+      previousFindings: "previous-findings.md",
       postResult: "post-result.json",
       meta: "meta.json",
     }).map(([name, file]) => [name, path.join(cacheDir, file)]),
   );
+  paths.state = path.join(info.commonDir, "dual-review", `${targetKey(context)}.json`);
+  const state = readState(paths.state);
   const cached = {
     claude: nonEmpty(paths.claude),
     gpt: nonEmpty(paths.gpt),
     synthesis: nonEmpty(paths.synthesis),
   };
-  if (!cached.synthesis) fs.rmSync(paths.gptSkipped, { force: true });
+  if (!cached.synthesis) {
+    fs.rmSync(paths.gptSkipped, { force: true });
+    fs.rmSync(paths.previous, { force: true });
+    const previous = previousRun(state, key);
+    if (previous?.findings.length > 0) {
+      fs.writeFileSync(paths.previous, JSON.stringify(previous, null, 2));
+      fs.writeFileSync(paths.previousFindings, previousFindings(previous));
+    }
+  }
+  const comparing = nonEmpty(paths.previous);
 
   const worktreePath = cached.synthesis ? null : ensureWorktree(context, cacheDir, info);
 
@@ -706,9 +742,12 @@ function main() {
   const reviewerTemplate = fs.readFileSync(path.join(SKILL_DIR, "prompts", "reviewer.md"), "utf8");
   const synthesisTemplate = fs.readFileSync(path.join(SKILL_DIR, "prompts", "synthesis.md"), "utf8");
   fs.writeFileSync(paths.reviewerPrompt, `${reviewerTemplate.trimEnd()}\n\nThe review request is at: ${paths.request}\n`);
+  const comparison = comparing
+    ? `\n\n${fs.readFileSync(path.join(SKILL_DIR, "prompts", "comparison.md"), "utf8").trimEnd()}`
+    : "";
   fs.writeFileSync(
     paths.synthesisPrompt,
-    `${synthesisTemplate.trimEnd()}\n\nFiles (absolute paths):\n- Review request: ${paths.request}\n- Claude review: ${paths.claude}\n- GPT review: ${paths.gpt}\n`,
+    `${synthesisTemplate.trimEnd()}${comparison}\n\nFiles (absolute paths):\n- Review request: ${paths.request}\n- Claude review: ${paths.claude}\n- GPT review: ${paths.gpt}\n${comparing ? `- Previous findings: ${paths.previousFindings}\n` : ""}`,
   );
 
   const meta = {
@@ -737,6 +776,7 @@ function main() {
     pending: options.pending,
     force: options.force,
     createdAt: new Date().toISOString(),
+    artifactUrl: state.url,
     paths,
     cached,
   };

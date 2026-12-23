@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // dual-review — render findings.json into report.html (the artifact page).
 //
-//   render-report.mjs <cacheDir>                    write report.html, print title + description
+//   render-report.mjs <cacheDir>                    write report.html and page/index.html, print the
+//                                                   title, description and any page to update
 //   render-report.mjs <cacheDir> --save-url <url>   record the published artifact URL
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { count, formatLocation, SEVERITIES } from "./findings.mjs";
+import { readState, writeState } from "./state.mjs";
 
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
@@ -25,8 +27,8 @@ if (saveIndex !== -1) {
     console.error("--save-url requires a URL");
     process.exit(2);
   }
-  fs.writeFileSync(meta.paths.artifact, JSON.stringify({ url, savedAt: new Date().toISOString() }, null, 2));
-  console.log(`Recorded artifact URL in ${meta.paths.artifact}`);
+  writeState(meta.paths.state, { ...readState(meta.paths.state), url });
+  console.log(`Recorded artifact URL in ${meta.paths.state}`);
   process.exit(0);
 }
 
@@ -183,18 +185,19 @@ function detailHtml(finding) {
 
 function findingHtml(finding, collapsed) {
   const label = SOURCE_LABELS[finding.source];
-  const source = label ? `<span class="src src-${esc(finding.source)}">${label}</span>` : "";
+  const status = data.previousSha && finding.status ? `<span class="status">${finding.status === "new" ? "New" : "Still open"}</span>` : "";
+  const source = `${status}${label ? `<span class="src src-${esc(finding.source)}">${label}</span>` : ""}`;
   const cls = `finding sev-${esc(finding.severity)}`;
   if (collapsed) {
     const [first, ...rest] = findingLocations(finding);
     const where = first ? `<span class="where">${esc(formatLocation(first))}${rest.length ? ` +${rest.length}` : ""}</span>` : "";
     return `<li><details class="${cls}"><summary><span class="sum"><b>${inline(finding.title)}</b>${where}</span></summary>
-<div class="details-body">${source}
+<div class="details-body"><span class="tags">${source}</span>
 ${locationHtml(finding)}
 ${detailHtml(finding)}</div></details></li>`;
   }
   return `<li><article class="${cls}">
-<header><h3>${inline(finding.title)}</h3>${source}</header>
+<header><h3>${inline(finding.title)}</h3><span class="tags">${source}</span></header>
 ${locationHtml(finding)}
 ${detailHtml(finding)}
 </article></li>`;
@@ -229,8 +232,10 @@ const metaItems = [
 const [lead, ...restOfSummary] = (data.summary || "No summary was produced.").split(/(?<=[.!?])\s+(?=[A-Z`])/);
 
 // ---- counts
-const visible = data.findings.filter((f) => f.bucket !== "already-raised");
-const alreadyRaised = data.findings.filter((f) => f.bucket === "already-raised");
+// A finding still open from the previous run stays in view although it is not posted again.
+const isVisible = (f) => f.bucket !== "already-raised" || f.status === "still-open";
+const visible = data.findings.filter(isVisible);
+const alreadyRaised = data.findings.filter((f) => !isVisible(f));
 const groups = [...SEVERITIES, "unclassified"]
   .map((severity) => ({ severity, items: visible.filter((f) => f.severity === severity) }))
   .filter(({ items }) => items.length > 0);
@@ -246,6 +251,11 @@ const countsHtml = data.findings.length
   ? `<div class="counts">${groups
       .map(({ severity, items }) => `<a class="sev-${severity}" href="#${severity}"><b>${items.length}</b> ${severity}</a>`)
       .join("")}<span class="agreement">${agreement}</span></div>`
+  : "";
+
+const stillOpen = visible.filter((f) => f.status === "still-open").length;
+const sinceHtml = data.previousSha
+  ? `<p class="since">Since ${mono(short(data.previousSha))}: ${visible.length - stillOpen} new · ${stillOpen} still open · ${data.closed.length} closed</p>`
   : "";
 
 // ---- sections
@@ -265,9 +275,10 @@ const alreadyRaisedHtml = alreadyRaised.length
   ? `<details><summary>Already raised on the PR <span class="count">${alreadyRaised.length}</span></summary><div class="details-body">${findingList(alreadyRaised)}</div></details>`
   : "";
 
-const droppedHtml = data.dropped.length
-  ? `<details><summary>Dropped by the synthesis <span class="count">${data.dropped.length}</span></summary><div class="details-body"><div class="md"><ul>${data.dropped.map((item) => `<li>${inline(item)}</li>`).join("")}</ul></div></div></details>`
-  : "";
+function listDetails(label, items) {
+  if (items.length === 0) return "";
+  return `<details><summary>${esc(label)} <span class="count">${items.length}</span></summary><div class="details-body"><div class="md"><ul>${items.map((item) => `<li>${inline(item)}</li>`).join("")}</ul></div></div></details>`;
+}
 
 function reviewerDetails(label, reviewer, file) {
   if (!reviewer.present) {
@@ -303,11 +314,13 @@ const content = `
 <p class="lead">${inline(lead)}</p>
 ${restOfSummary.length ? `<p class="summary">${inline(restOfSummary.join(" "))}</p>` : ""}
 ${countsHtml}
+${sinceHtml}
 ${sections}
 ${emptyState}
 <h2>Context</h2>
 ${alreadyRaisedHtml}
-${droppedHtml}
+${listDetails(`Closed since ${short(data.previousSha)}`, data.closed)}
+${listDetails("Dropped by the synthesis", data.dropped)}
 ${rawReviews}
 ${filesHtml}
 <footer class="foot">Reviewed by ${reviewers}.<br>Run <code>${esc(rerun)}</code> to refresh both reviews.</footer>
@@ -316,4 +329,23 @@ ${filesHtml}
 // Replacer functions, because review text can contain replacement patterns such as $&.
 const html = template.replace("{{TITLE}}", () => esc(title)).replace("{{CONTENT}}", () => content);
 fs.writeFileSync(meta.paths.report, html);
-console.log(JSON.stringify({ report: meta.paths.report, title, description }, null, 2));
+
+// The same page as a complete document, for a publishing tool that does not add the skeleton.
+const page = path.join(meta.cacheDir, "page", "index.html");
+const headEnd = html.indexOf("</style>") + "</style>".length;
+const search = "Code review report. Lists findings by severity with their location, impact and fix, a merge verdict, and the full text of both model reviews.";
+fs.mkdirSync(path.dirname(page), { recursive: true });
+fs.writeFileSync(
+  page,
+  `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${html.slice(0, headEnd).replace("</title>", () => `</title>\n<meta name="claude:search" content="${search}">`)}
+</head>
+<body>${html.slice(headEnd)}</body>
+</html>
+`,
+);
+console.log(JSON.stringify({ report: meta.paths.report, page, title, description, url: readState(meta.paths.state).url }, null, 2));

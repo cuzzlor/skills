@@ -10,9 +10,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readState, recordRun, writeState } from "./state.mjs";
 
 export const SEVERITIES = ["blocker", "major", "minor", "nit"];
 export const SOURCES = ["confirmed", "disputed", "claude-only", "gpt-only", "already-raised"];
+const STATUSES = ["new", "still-open"];
 export const POSTED_MARKER = "<!-- dual-review -->";
 
 function field(body, name) {
@@ -42,10 +44,12 @@ export function parseFindings(markdown) {
       const body = bodyLines.join("\n");
       const severity = field(body, "Severity").toLowerCase();
       const source = field(body, "Source").toLowerCase();
+      const status = field(body, "Status").toLowerCase();
       return {
         title: (title ?? "").trim(),
         severity: SEVERITIES.includes(severity) ? severity : "unclassified",
         source: SOURCES.includes(source) ? source : "unknown",
+        status: STATUSES.includes(status) ? status : null,
         raisedAs: field(body, "Raised as").replaceAll("`", ""),
         severityReason: field(body, "Severity reason"),
         location: field(body, "Location").replace(/^`+|`+$/g, "").trim(),
@@ -53,6 +57,27 @@ export function parseFindings(markdown) {
         recommendation: field(body, "Recommendation"),
       };
     });
+}
+
+function bullets(markdown, name) {
+  return [...section(markdown, name).matchAll(/^[-*]\s+(.+)$/gm)].map((match) => match[1].trim());
+}
+
+const plain = (text) => text.replaceAll("`", "").toLowerCase();
+
+// Every finding of the previous run is either still open or closed, under its previous title.
+function comparisonProblems(markdown, previous) {
+  const findings = parseFindings(markdown);
+  const open = findings.filter((finding) => finding.status === "still-open").map((finding) => plain(finding.title));
+  const closed = bullets(markdown, "Closed").map(plain);
+  const lost = previous.findings.filter(({ title }) => {
+    const name = plain(title);
+    return !open.includes(name) && !closed.some((line) => line.startsWith(name));
+  });
+  return [
+    ...findings.filter((finding) => !finding.status).map((finding) => `"${finding.title}": missing or invalid Status`),
+    ...lost.map(({ title }) => `previous finding "${title}" is neither still-open nor under "## Closed"`),
+  ];
 }
 
 function formatProblems(markdown) {
@@ -122,7 +147,7 @@ function anchored(located, index) {
   return located.startLine === undefined || lines.has(located.startLine);
 }
 
-function previouslyPosted(located, priorComments) {
+function postedAtLine(located, priorComments) {
   return priorComments.some(
     (comment) =>
       comment.body?.includes(POSTED_MARKER) && comment.file === located.file && comment.line === located.line,
@@ -158,6 +183,14 @@ function reviewerSection(file, skippedFile) {
   return { present: false, skipped, summary: "", structured: false, findings: [] };
 }
 
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 function main() {
   const cacheDir = process.argv[2] && path.resolve(process.argv[2]);
   if (!cacheDir) {
@@ -170,16 +203,15 @@ function main() {
     process.exit(1);
   }
   const synthesis = fs.readFileSync(meta.paths.synthesis, "utf8");
-  const problems = formatProblems(synthesis);
+  const previous = readJson(meta.paths.previous);
+  const problems = [...formatProblems(synthesis), ...(previous ? comparisonProblems(synthesis, previous) : [])];
   if (problems.length > 0) {
     console.error(`dual-review: ${meta.paths.synthesis} does not follow the required format:\n- ${problems.join("\n- ")}`);
     if (!process.argv.includes("--allow-incomplete")) process.exit(1);
   }
   const diff = fs.readFileSync(meta.paths.diff, "utf8");
-  let priorComments = [];
-  try {
-    priorComments = JSON.parse(fs.readFileSync(meta.paths.priorComments, "utf8"));
-  } catch {}
+  const priorComments = readJson(meta.paths.priorComments) ?? [];
+  const postedBefore = new Set(previous?.findings.filter((finding) => finding.posted).map(({ title }) => plain(title)));
   const index = buildDiffIndex(diff);
 
   const findings = parseFindings(synthesis).map((finding) => {
@@ -189,8 +221,11 @@ function main() {
     const isAnchored = onDiff !== undefined;
     let bucket = "unanchored";
     let posted = false;
-    if (finding.source === "already-raised") bucket = "already-raised";
-    else if (isAnchored && previouslyPosted(located, priorComments)) {
+    if (finding.status === "still-open" && postedBefore.has(plain(finding.title))) {
+      bucket = "already-raised";
+      posted = true;
+    } else if (finding.source === "already-raised") bucket = "already-raised";
+    else if (isAnchored && postedAtLine(located, priorComments)) {
       bucket = "already-raised";
       posted = true;
     } else if (isAnchored) bucket = "line";
@@ -209,7 +244,9 @@ function main() {
   const result = {
     generatedAt: new Date().toISOString(),
     summary: summaryText(synthesis),
-    dropped: [...section(synthesis, "Dropped").matchAll(/^[-*]\s+(.+)$/gm)].map((match) => match[1].trim()),
+    dropped: bullets(synthesis, "Dropped"),
+    previousSha: previous?.headSha ?? null,
+    closed: previous ? bullets(synthesis, "Closed") : [],
     counts: {
       severity: count(findings, "severity", [...SEVERITIES, "unclassified"]),
       source: count(findings, "source", [...SOURCES, "unknown"]),
@@ -222,6 +259,24 @@ function main() {
     },
   };
   fs.writeFileSync(meta.paths.findings, JSON.stringify(result, null, 2));
+
+  const state = readState(meta.paths.state);
+  const recorded = state.runs.find((run) => run.key === meta.cacheKey);
+  const posted = new Set(recorded?.findings.filter((finding) => finding.posted).map(({ title }) => title));
+  recordRun(state, {
+    key: meta.cacheKey,
+    headSha: meta.headSha,
+    findings: findings.map(({ title, severity, source, location, impact, recommendation, previouslyPosted }) => ({
+      title,
+      severity,
+      source,
+      location,
+      impact,
+      recommendation,
+      posted: previouslyPosted || posted.has(title),
+    })),
+  });
+  writeState(meta.paths.state, state);
 
   const sev = result.counts.severity;
   const src = result.counts.source;
@@ -237,6 +292,10 @@ function main() {
   console.log(
     `posting: ${bucket.line} anchored to diff lines, ${bucket.unanchored} unanchored (carried in the review body), ${bucket["already-raised"]} skipped as already raised`,
   );
+  if (previous) {
+    const open = findings.filter((finding) => finding.status === "still-open").length;
+    console.log(`since ${previous.headSha.slice(0, 7)}: ${findings.length - open} new, ${open} still open, ${result.closed.length} closed`);
+  }
   if (!result.reviewers.gpt.present) {
     console.log(`gpt review: skipped${result.reviewers.gpt.skipped?.reason ? ` — ${result.reviewers.gpt.skipped.reason}` : ""}`);
   }

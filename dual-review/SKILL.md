@@ -2,7 +2,7 @@
 name: dual-review
 description: Two independent code reviews — a Claude subagent and a GPT model, run through opencode or a LiteLLM proxy — over a PR, a remote branch, or the current branch's diff, run concurrently and synthesised into one calibrated review, published as an artifact and optionally posted to the PR as line comments. Triggers: "dual review", "review this PR with both models", "second-opinion review", "/dual-review 123".
 argument-hint: [pr-number|pr-url|branch|origin/branch] [--base <ref>] [--working-tree] [--model <provider/model>] [--backend opencode|litellm] [--claude-model opus|sonnet|haiku] [--post] [--pending] [--force]
-allowed-tools: Bash(node:*), Read, Agent, Artifact, AskUserQuestion
+allowed-tools: Bash(node:*), Read, Agent, Artifact, mcp__claude-artifacts__publish_files, mcp__claude-artifacts__get_artifact, AskUserQuestion
 ---
 
 # Dual review
@@ -70,7 +70,12 @@ If `findings.mjs` fails because the synthesis does not follow the required forma
 
 ## 5. Publish the artifact
 
-Call `Artifact` with `file_path: <cacheDir>/report.html`, the printed `title` and `description`, and `icon: "search"` on a first publish. If `<cacheDir>/artifact.json` exists, pass its `url` so the rerun updates the same page (and omit `icon`). After publishing, record the URL:
+Each PR or branch has one page, and a run on new commits updates it. `render-report.mjs` prints its `url`, or `null` before the first publish.
+
+- **With the `Artifact` tool:** `file_path: <cacheDir>/report.html`, the printed `title` and `description`, and `icon: "search"`. When `url` is set, pass it and omit `icon`.
+- **Otherwise, with `publish_files` from the `claude-artifacts` server:** `files: [{ as: "index.html", path: <page> }]` with the printed `page`, `title` and `icon: "search"`. When `url` is set, first call `get_artifact` with it, then pass the returned `slug`, `version` as `base_version`, and `read` as `shared_live` when it is not `owner`; omit `icon`.
+
+If the page at `url` no longer exists or you cannot edit it, publish a new one. With neither tool, give the user the path of `page`. After publishing, record the URL:
 
 ```
 node ${CLAUDE_SKILL_DIR}/scripts/render-report.mjs <cacheDir> --save-url <artifact-url>
@@ -80,7 +85,7 @@ The page is designed by the template; publish it as-is rather than restyling it 
 
 ## 6. Report to the user
 
-In the terminal: the synthesis Summary paragraph, the severity and agreement counts, the artifact link, and the cache directory. Note any skipped reviewer. Keep it short — the artifact carries the detail.
+In the terminal: the synthesis Summary paragraph, the severity and agreement counts, what is new, still open and closed since the previous run when there was one, the artifact link, and the cache directory. Note any skipped reviewer. Keep it short — the artifact carries the detail.
 
 ## 7. Post to the PR (PR mode only)
 
@@ -113,4 +118,5 @@ Removes the detached worktree if one was created for a PR or remote branch. Alwa
 - **"could not resolve <branch>"** — the branch is neither local nor on `origin`; pass `origin/<name>` for another remote name, or a PR number.
 - **Findings at wrong lines.** Reviewers are told to use the request's gutter numbers; a finding whose line is not part of the diff is carried in the review body instead of being posted inline, never silently dropped.
 - **Pending review already exists.** GitHub allows one pending review per person on a PR, and the REST API cannot add comments to it. Submit or delete it on GitHub, then post again.
+- **Comparison with the previous run.** The page address and the findings of the last five runs are kept per PR or branch in `<git common dir>/dual-review/`, shared by all worktrees. Delete the target's file there to start fresh.
 - **Stale cache.** The cache key includes the head SHA (and base SHA for branch diffs), so new commits get a fresh directory automatically; `--force` reruns the models for the same commit.
