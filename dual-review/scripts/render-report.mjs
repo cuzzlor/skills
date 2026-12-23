@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { SEVERITIES } from "./findings.mjs";
+import { count, formatLocation, SEVERITIES } from "./findings.mjs";
 
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
@@ -113,99 +113,145 @@ const title = isPr ? `${repoName} #${meta.prNumber} review` : `${repoName} ${met
 const description = data.summary.split(/(?<=\.)\s+/)[0] || `Dual review of ${title}`;
 const canLink = Boolean(meta.repo) && meta.mode !== "working-tree";
 
-function blobLink(finding) {
-  if (!canLink || !finding.file) return null;
-  const range = finding.startLine ? `L${finding.startLine}-L${finding.line}` : `L${finding.line}`;
-  return `https://github.com/${meta.repo}/blob/${meta.headSha}/${finding.file}#${range}`;
+function blobLink({ file, line, startLine }) {
+  if (!canLink || !file) return null;
+  const range = startLine ? `L${startLine}-L${line}` : `L${line}`;
+  return `https://github.com/${meta.repo}/blob/${meta.headSha}/${file.split("/").map(encodeURIComponent).join("/")}#${range}`;
+}
+
+function externalLink(href, html) {
+  return `<a href="${esc(href)}" target="_blank" rel="noopener">${html}</a>`;
+}
+
+function findingLocations(finding) {
+  return finding.file ? [finding, ...finding.otherLocations] : [];
 }
 
 function locationHtml(finding) {
-  if (!finding.location || finding.location.toLowerCase() === "n/a") return "";
-  const link = blobLink(finding);
-  const text = esc(finding.location);
-  return `<div class="loc">${link ? `<a href="${esc(link)}" target="_blank" rel="noopener">${text}</a>` : text}</div>`;
+  const located = findingLocations(finding);
+  if (located.length === 0) {
+    return /^(n\/a)?$/i.test(finding.location) ? "" : `<div class="loc">${esc(finding.location)}</div>`;
+  }
+  const items = located.map((location) => {
+    const href = blobLink(location);
+    const text = esc(formatLocation(location));
+    return `<span>${href ? externalLink(href, text) : text}</span>`;
+  });
+  return `<div class="loc">${items.join("")}</div>`;
 }
 
-function findingHtml(finding, { showSource = true } = {}) {
-  const src = showSource && finding.source !== "unknown" ? `<span class="badge src src-${esc(finding.source)}">${esc(finding.source.replace("-", " "))}</span>` : "";
+// What "Copy as prompt" puts on the clipboard: enough for a coding agent that has only the checkout.
+function fixPrompt(finding) {
+  const located = findingLocations(finding).map(formatLocation);
+  const where = located.length ? located.join(", ") : finding.location;
+  return [
+    `A code review of ${meta.repo ?? repoName} ${isPr ? `PR #${meta.prNumber} (${meta.headRef})` : meta.headRef} at ${short(meta.headSha)} raised this ${finding.severity} finding. Check it against the current code. If it holds, fix it; if not, say why.`,
+    "",
+    `Finding: ${finding.title}`,
+    ...(where && !/^n\/a$/i.test(where) ? [`Location: ${where}`] : []),
+    `Impact: ${finding.impact}`,
+    `Recommendation: ${finding.recommendation}`,
+  ].join("\n");
+}
+
+const SOURCE_LABELS = {
+  confirmed: "confirmed by both",
+  disputed: "disputed",
+  "claude-only": "Claude only",
+  "gpt-only": "GPT only",
+};
+
+function detailHtml(finding) {
   const rows = [
     finding.impact ? `<dt>Impact</dt><dd>${inline(finding.impact)}</dd>` : "",
-    finding.recommendation ? `<dt>Recommendation</dt><dd>${inline(finding.recommendation)}</dd>` : "",
+    finding.recommendation ? `<dt>Fix</dt><dd>${inline(finding.recommendation)}</dd>` : "",
   ].join("");
-  return `<li><article class="finding sev-${esc(finding.severity)}">
-<header><span class="badge sev">${esc(finding.severity)}</span>${src}<h3>${inline(finding.title)}</h3></header>
+  return `${rows ? `<dl class="detail">${rows}</dl>` : ""}
+<button type="button" class="copy" data-prompt="${esc(fixPrompt(finding))}">Copy as prompt</button>`;
+}
+
+function findingHtml(finding, collapsed) {
+  const label = SOURCE_LABELS[finding.source];
+  const source = label ? `<span class="src src-${esc(finding.source)}">${label}</span>` : "";
+  const cls = `finding sev-${esc(finding.severity)}`;
+  if (collapsed) {
+    const [first, ...rest] = findingLocations(finding);
+    const where = first ? `<span class="where">${esc(formatLocation(first))}${rest.length ? ` +${rest.length}` : ""}</span>` : "";
+    return `<li><details class="${cls}"><summary><span class="sum"><b>${inline(finding.title)}</b>${where}</span></summary>
+<div class="details-body">${source}
 ${locationHtml(finding)}
-${rows ? `<dl class="detail">${rows}</dl>` : ""}
+${detailHtml(finding)}</div></details></li>`;
+  }
+  return `<li><article class="${cls}">
+<header><h3>${inline(finding.title)}</h3>${source}</header>
+${locationHtml(finding)}
+${detailHtml(finding)}
 </article></li>`;
 }
 
-function findingList(items, options) {
-  return `<ol class="findings">${items.map((f) => findingHtml(f, options)).join("\n")}</ol>`;
+function findingList(items, collapsed = false) {
+  return `<ol class="findings">${items.map((f) => findingHtml(f, collapsed)).join("\n")}</ol>`;
 }
 
 // ---- header
-const targetHtml = isPr
-  ? `<a href="${esc(meta.prUrl)}" target="_blank" rel="noopener">#${meta.prNumber}</a>${meta.prTitle ? ` · ${esc(meta.prTitle)}` : ""}`
-  : `<span class="mono">${esc(meta.headRef)}</span>${meta.mode === "working-tree" ? " · working tree" : ""}`;
 const short = (sha) => (sha ? sha.slice(0, 7) : "—");
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const mono = (text) => `<span class="mono">${esc(text)}</span>`;
 let gptUsage = null;
 try {
   gptUsage = JSON.parse(fs.readFileSync(meta.paths.gptUsage, "utf8"));
 } catch {}
 const gptSkipped = data.reviewers.gpt.skipped;
-const reviewersHtml = `Claude${meta.claudeModel ? ` (${esc(meta.claudeModel)})` : ""} · <span class="mono">${esc(meta.gptModel)}</span> via ${esc(meta.gptBackend ?? "opencode")}${
-  gptSkipped ? " (skipped)" : ""
-}`;
-const usageHtml = gptUsage
-  ? `${(gptUsage.input / 1000).toFixed(1)}k in / ${(gptUsage.output / 1000).toFixed(1)}k out · ${gptUsage.elapsedSeconds}s`
-  : null;
-const generated = new Date(data.generatedAt).toLocaleString("en-AU", { dateStyle: "medium", timeStyle: "short" });
-
+const kicker = isPr
+  ? externalLink(meta.prUrl, `${esc(repoName)} #${meta.prNumber}`)
+  : `${esc(repoName)} · ${meta.mode === "working-tree" ? "working tree" : "branch"}`;
+const heading = isPr ? esc(meta.prTitle || `Pull request #${meta.prNumber}`) : esc(meta.headRef);
 const metaItems = [
-  [isPr ? "Pull request" : "Target", targetHtml],
-  ["Base → head", `<span class="mono">${esc(meta.baseRef)} @ ${short(meta.baseSha)} → ${esc(isPr ? meta.headRef : "")}${isPr ? " @ " : ""}${short(meta.headSha)}</span>`],
-  ["Reviewers", reviewersHtml],
-  ["Changed files", `${meta.changedFiles.length}${isPr && meta.priorCommentCount ? ` · ${meta.priorCommentCount} prior comment${meta.priorCommentCount === 1 ? "" : "s"}` : ""}`],
-  ["Generated", esc(generated)],
-  ...(usageHtml ? [["GPT usage", esc(usageHtml)]] : []),
+  `${mono(meta.headRef)} → ${mono(meta.baseRef)}`,
+  `${mono(short(meta.headSha))}${meta.mode === "working-tree" ? " + uncommitted" : ""}`,
+  plural(meta.changedFiles.length, "file"),
+  ...(isPr && meta.priorCommentCount ? [plural(meta.priorCommentCount, "prior comment")] : []),
+  esc(new Date(data.generatedAt).toLocaleString("en-AU", { dateStyle: "medium", timeStyle: "short" })),
 ];
 
-// ---- tiles + agreement
-const sev = data.counts.severity;
-const src = data.counts.source;
+// The first sentence leads; the rest follows as body text.
+const [lead, ...restOfSummary] = (data.summary || "No summary was produced.").split(/(?<=[.!?])\s+(?=[A-Z`])/);
+
+// ---- counts
 const visible = data.findings.filter((f) => f.bucket !== "already-raised");
 const alreadyRaised = data.findings.filter((f) => f.bucket === "already-raised");
-const tiles = SEVERITIES.map(
-  (s) => `<div class="tile sev-${s}${sev[s] ? "" : " zero"}"><div class="n">${sev[s]}</div><div class="l">${s}</div></div>`,
-).join("");
-const agreementItems = [
-  ["confirmed by both", src.confirmed],
-  ["Claude only", src["claude-only"]],
-  ["GPT only", src["gpt-only"]],
-  ["disputed", src.disputed],
-  ["already raised", alreadyRaised.length],
+const groups = [...SEVERITIES, "unclassified"]
+  .map((severity) => ({ severity, items: visible.filter((f) => f.severity === severity) }))
+  .filter(({ items }) => items.length > 0);
+const src = count(visible, "source", Object.keys(SOURCE_LABELS));
+const agreement = [
+  ...Object.entries(SOURCE_LABELS).map(([source, label]) => [src[source], label]),
+  [alreadyRaised.length, "already raised"],
 ]
-  .filter(([, n]) => n > 0)
-  .map(([label, n]) => `<li><b>${n}</b> ${label}</li>`)
-  .join("");
+  .filter(([n]) => n > 0)
+  .map(([n, label]) => `${n} ${label}`)
+  .join(" · ");
+const countsHtml = data.findings.length
+  ? `<div class="counts">${groups
+      .map(({ severity, items }) => `<a class="sev-${severity}" href="#${severity}"><b>${items.length}</b> ${severity}</a>`)
+      .join("")}<span class="agreement">${agreement}</span></div>`
+  : "";
 
 // ---- sections
-const sections = [...SEVERITIES, "unclassified"]
-  .map((s) => ({ severity: s, items: visible.filter((f) => f.severity === s) }))
-  .filter(({ items }) => items.length > 0)
+const sections = groups
   .map(
     ({ severity, items }) =>
-      `<h2>${esc(severity)} <span class="count">${items.length}</span></h2>\n${findingList(items)}`,
+      `<h2 id="${severity}">${severity[0].toUpperCase()}${severity.slice(1)} <span class="count">${items.length}</span></h2>\n${findingList(items, severity === "nit")}`,
   )
   .join("\n");
 
 const emptyState =
   visible.length === 0
-    ? `<h2>Findings <span class="count">0</span></h2><div class="empty">No findings cleared the bar${alreadyRaised.length ? ` beyond ${alreadyRaised.length} already raised on the PR` : ""}.</div>`
+    ? `<div class="empty">No findings cleared the bar${alreadyRaised.length ? ` beyond ${alreadyRaised.length} already raised on the PR` : ""}.</div>`
     : "";
 
 const alreadyRaisedHtml = alreadyRaised.length
-  ? `<details><summary>Already raised on the PR <span class="count">${alreadyRaised.length}</span></summary><div class="details-body">${findingList(alreadyRaised, { showSource: false })}</div></details>`
+  ? `<details><summary>Already raised on the PR <span class="count">${alreadyRaised.length}</span></summary><div class="details-body">${findingList(alreadyRaised)}</div></details>`
   : "";
 
 function reviewerDetails(label, reviewer, file) {
@@ -213,8 +259,8 @@ function reviewerDetails(label, reviewer, file) {
     return `<details><summary>${esc(label)} <span class="count">skipped</span></summary><div class="details-body"><p class="md">${esc(reviewer.skipped?.reason ?? "The review did not run.")}</p></div></details>`;
   }
   const raw = fs.readFileSync(file, "utf8");
-  const count = reviewer.structured ? `${reviewer.findings.length} finding${reviewer.findings.length === 1 ? "" : "s"}` : "raw";
-  return `<details><summary>${esc(label)} <span class="count">${count}</span></summary><div class="details-body"><div class="md">${markdown(raw)}</div></div></details>`;
+  const total = reviewer.structured ? plural(reviewer.findings.length, "finding") : "raw";
+  return `<details><summary>${esc(label)} <span class="count">${total}</span></summary><div class="details-body"><div class="md">${markdown(raw)}</div></div></details>`;
 }
 
 const rawReviews = [
@@ -226,26 +272,32 @@ const filesHtml = `<details><summary>Changed files <span class="count">${meta.ch
   .map((f) => `<li>${esc(f)}</li>`)
   .join("")}</ul></div></details>`;
 
+const usage = gptUsage
+  ? ` (${Math.round(gptUsage.input / 1000)}k tokens in, ${(gptUsage.output / 1000).toFixed(1)}k out, ${Math.round(gptUsage.elapsedSeconds)}s)`
+  : "";
+const reviewers = `Claude${meta.claudeModel ? ` (${esc(meta.claudeModel)})` : ""} and ${mono(meta.gptModel)} via ${esc(meta.gptBackend ?? "opencode")}${gptSkipped ? " (skipped)" : esc(usage)}`;
+const rerun = `/dual-review${isPr ? ` ${meta.prNumber}` : meta.mode === "working-tree" ? " --working-tree" : ` ${meta.headRef}`} --force`;
+
 const content = `
 <header>
-  <div class="eyebrow">Dual review · ${esc(meta.mode === "pr" ? "pull request" : meta.mode === "working-tree" ? "working tree" : "branch")}</div>
-  <h1>${esc(repoName)} ${isPr ? `<span class="num">#${meta.prNumber}</span>` : `<span class="num mono">${esc(meta.headRef)}</span>`}${
-    isPr && meta.prTitle ? `<span class="title-sub">${esc(meta.prTitle)}</span>` : ""
-  }</h1>
-  <dl class="meta">${metaItems.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("")}</dl>
+  <p class="kicker">${kicker}</p>
+  <h1>${heading}</h1>
+  <ul class="meta">${metaItems.map((item) => `<li>${item}</li>`).join("")}</ul>
   ${gptSkipped ? `<div class="notice">GPT review skipped — ${esc(gptSkipped.reason ?? "unknown reason")}. This synthesis is Claude-only.</div>` : ""}
 </header>
-<p class="summary">${inline(data.summary || "No summary was produced.")}</p>
-<div class="tiles">${tiles}</div>
-${agreementItems ? `<ul class="agreement">${agreementItems}</ul>` : ""}
+<p class="lead">${inline(lead)}</p>
+${restOfSummary.length ? `<p class="summary">${inline(restOfSummary.join(" "))}</p>` : ""}
+${countsHtml}
 ${sections}
 ${emptyState}
-${alreadyRaisedHtml ? `<h2>Context</h2>${alreadyRaisedHtml}` : "<h2>Context</h2>"}
+<h2>Context</h2>
+${alreadyRaisedHtml}
 ${rawReviews}
 ${filesHtml}
-<footer class="foot">Artifacts: <code>${esc(meta.cacheDir)}</code><br>Rerun with <code>/dual-review${isPr ? ` ${meta.prNumber}` : ""} --force</code> to refresh both reviews.</footer>
+<footer class="foot">Reviewed by ${reviewers}.<br>Run <code>${esc(rerun)}</code> to refresh both reviews.</footer>
 `;
 
-const html = template.replace("{{TITLE}}", esc(title)).replace("{{CONTENT}}", content);
+// Replacer functions, because review text can contain replacement patterns such as $&.
+const html = template.replace("{{TITLE}}", () => esc(title)).replace("{{CONTENT}}", () => content);
 fs.writeFileSync(meta.paths.report, html);
 console.log(JSON.stringify({ report: meta.paths.report, title, description }, null, 2));
