@@ -111,12 +111,12 @@ After: In the settled state the progress indicator is hidden.
 
 <example>
 Before (doc): **The layout is a workbench.** This is the one view that fills the window instead of scrolling it. The height is the frame's — `100dvh − --header-height` — applied only when the route is active.
-After: The case layout fills the window; other pages scroll. Its height is `100dvh − --header-height`, applied only while the route is active.
+After: The case layout fills the window. Other pages scroll. Its height is `100dvh − --header-height`, applied only while the route is active.
 </example>
 
 <example>
 Before (doc): This section describes the comprehensive reporting feature. It leverages our robust pipeline in order to seamlessly deliver insights — not just data, but understanding. Note that reports are generated nightly.
-After: Reports are generated nightly as CSV.
+After: Reports are generated nightly.
 </example>
 
 <example>
