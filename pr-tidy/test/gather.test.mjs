@@ -275,3 +275,33 @@ test("pathspec: resolves from the current directory, and no pathspec means the w
   assert.deepEqual(files(r.gatherIn("sub", "--base", "main")), ["sub/b.md", "sub/skip.md", "top.md", "untracked.md"]);
   assert.deepEqual(files(r.gatherIn("sub", "--base", "main", "--", ":!skip.md")), ["sub/b.md", "top.md", "untracked.md"]);
 });
+
+// The tells reported for each line of a file.
+const tells = (inventory, file) => Object.fromEntries((inventory.files.find((f) => f.file === file)?.candidates ?? []).map((c) => [c.line, c.hits.map((h) => h.tell)]));
+
+test("lint: quoted text, code spans and link targets are not linted", (t) => {
+  const inventory = repo(t, {
+    branch: {
+      "a.md": 'Delete "robust" and `simply`.\n\nSee [the page](https://x.y/robust--thing).\n\nThis is robust.\n',
+      "s.graphql": 'type A {\n  "Computed by a worker."\n  a: Int\n  """The `job` value."""\n  b: Int\n}\n',
+      "u.tsx": 'export const A = () => <Row className="table server" title="The server failed" />\n',
+    },
+  }).gather();
+  assert.deepEqual(tells(inventory, "a.md"), { 1: [], 3: [], 5: ["self-praise"] });
+  assert.deepEqual(tells(inventory, "s.graphql"), { 2: ["leak"], 4: [] });
+  assert.deepEqual(inventory.files.find((f) => f.file === "u.tsx").candidates[0].hits.map((h) => h.match), ["server"]);
+});
+
+test("lint: literal uses of common words are not reported", (t) => {
+  const plain = [
+    "The test harness reads the clean text.", "Navigate to the page for the account realm.", "It selects the very same kind of record.",
+    "Titles are no longer than 20 characters.", "More and more flags.", "## Pricing", "Run `x`, or npm run scripts -- one.", "The Royal North Shore Hospital Group.", "An allow-listed name.",
+  ];
+  const mannered = {
+    "The key is used to sign the URL.": "narration", "Harness the power of tools.": "ai-vocabulary", "Navigate the complexities.": "ai-vocabulary", "A clean design.": "self-praise", "It used to be slow.": "change-narration",
+    "It kind of works.": "hedge", "Logs, traces and more.": "etc", "## Generating reports": "gerund-heading", "One -- two.": "em-dash", "It is very fast.": "filler", "It no longer runs.": "change-narration",
+  };
+  const inventory = repo(t, { branch: { "plain.md": plain.join("\n"), "mannered.md": Object.keys(mannered).join("\n") } }).gather();
+  assert.deepEqual(Object.values(tells(inventory, "plain.md")), plain.map(() => []));
+  assert.deepEqual(Object.values(tells(inventory, "mannered.md")), Object.values(mannered).map((tell) => [tell]));
+});

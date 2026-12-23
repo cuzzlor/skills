@@ -41,7 +41,7 @@ After: Each view renders its buttons into the tab row through a portal ([case-ac
 
 <example>
 Before: A switch still costs one `case.viewed` audit row, plus one for the frame per case; Traces no longer reads the case, so a walk through all four is unchanged.
-After: Switching views writes one `case.viewed` audit row. Opening a case writes one more for the layout. Visiting all four views writes five rows, the same as before this change.
+After: Switching views writes one `case.viewed` audit row. Opening a case writes one more for the layout. Visiting all four views writes five rows.
 </example>
 
 <example>

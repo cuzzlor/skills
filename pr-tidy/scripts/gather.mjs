@@ -281,7 +281,7 @@ function sourceCandidates(file, content, lines, categories) {
   const starts = [0];
   for (let i = 0; i < content.length; i++) if (content[i] === "\n") starts.push(i + 1);
   // For each line, the prose of each kind, and the line with comments blanked out for the pattern-based guesses.
-  const byLine = lines.map(() => ({ kinds: new Map(), hasString: false }));
+  const byLine = lines.map(() => ({ kinds: new Map(), strings: [] }));
   const visible = [...lines];
   let line = 0;
   for (const span of spans) {
@@ -297,20 +297,24 @@ function sourceCandidates(file, content, lines, categories) {
       else if (i18n && (span.keyed || span.type === "text")) kind = "ui-text";
       else if (span.type === "text" && !isTest) kind = "ui-text";
       const entry = byLine[n];
-      if (span.type === "string") entry.hasString = true;
+      if (span.type === "string") entry.strings.push(lines[n].slice(from, to).replace(/^["'`]+|["'`]+$/g, ""));
       if (kind) entry.kinds.set(kind, [entry.kinds.get(kind), lines[n].slice(from, to)].filter(Boolean).join(" "));
       if (span.type === "comment" || span.type === "doc") visible[n] = visible[n].slice(0, from) + " ".repeat(Math.max(0, to - from)) + visible[n].slice(to);
     }
   }
 
   const out = [];
-  byLine.forEach(({ kinds, hasString }, i) => {
+  byLine.forEach(({ kinds, strings }, i) => {
     const text = visible[i];
-    if (hasString && !schemaFile && !i18n) {
-      if (schemaCode && INLINE_SCHEMA_PATTERN.test(text)) kinds.set("schema-description", text);
+    // The pattern-based guesses read the whole line, but the prose is only in its strings. Class names and other
+    // single lower-case words are left out when the line has a string that looks like text.
+    const sentences = strings.filter((s) => /^[A-Z]|\s/.test(s.trim()));
+    const guessed = (sentences.length ? sentences : strings).join(" ");
+    if (strings.length && !schemaFile && !i18n) {
+      if (schemaCode && INLINE_SCHEMA_PATTERN.test(text)) kinds.set("schema-description", guessed);
       else if (!isTest && !kinds.has("ui-text")) {
-        if ((ui && UI_PROP_PATTERN.test(text)) || USER_ERROR_PATTERN.test(text) || UI_CALL_PATTERN.test(text)) kinds.set("ui-text", text);
-        else if (ui && TITLE_STRING_PATTERN.test(text) && !/^\s*(import|export|from|require|console\.|log)/.test(text)) kinds.set("ui-text?", text);
+        if ((ui && UI_PROP_PATTERN.test(text)) || USER_ERROR_PATTERN.test(text) || UI_CALL_PATTERN.test(text)) kinds.set("ui-text", guessed);
+        else if (ui && TITLE_STRING_PATTERN.test(text) && !/^\s*(import|export|from|require|console\.|log)/.test(text)) kinds.set("ui-text?", guessed);
       }
     }
     for (const [kind, prose] of kinds) out.push({ line: i + 1, kind, prose });
@@ -324,50 +328,57 @@ function sourceCandidates(file, content, lines, categories) {
 
 const TELLS = [
   // Vocabulary: filler, self-praise, hedges, and formal words with a plain equivalent.
-  ["filler", /\b(in order to|for the purpose of|it is (important|worth) (to )?not(e|ing)|note that|please note|it should be noted|needless to say|as (you can|we) (can )?see|basically|essentially|actually|simply|just|easily|of course|obviously|clearly|very|really|quite|somewhat|fairly|a (little|bit|number of|variety of|range of)|the fact that|at this point in time|in the event that|in terms of|with regard to|with respect to|due to the fact|on the other hand|going forward|at the end of the day|when it comes to|first and foremost)\b/i],
-  ["self-praise", /\b(robust|seamless(ly)?|elegant(ly)?|comprehensive(ly)?|powerful|cutting[- ]edge|state[- ]of[- ]the[- ]art|best[- ]in[- ]class|world[- ]class|intuitive|effortless(ly)?|beautiful(ly)?|clean(ly)?|gracefully|nicely|neatly|perfectly|blazing(ly)?[- ]fast|lightning[- ]fast|highly|truly|incredibly|extremely|super|rich|delightful|smart|clever|sophisticated|advanced|modern|efficient(ly)?|optimal|first-class)\b/i],
-  ["ai-vocabulary", /\b(delve|delves|delving|leverage[sd]?|leveraging|utili[sz]e[sd]?|utili[sz]ing|utili[sz]ation|facilitate[sd]?|streamline[sd]?|streamlining|empower(s|ed|ing)?|harness(es|ed|ing)?|unlock(s|ed|ing)?|elevate[sd]?|enhance[sd]?|enhancing|foster(s|ed|ing)?|underpin(s|ned|ning)?|pivotal|crucial|vital|paramount|holistic|synerg(y|ies|istic)|tapestry|landscape|realm|journey|navigate|navigating|orchestrate[sd]?|encompass(es|ed|ing)?|multifaceted|nuanced|meticulous(ly)?|intricate|myriad|plethora|granular|bespoke|ecosystem|paradigm|game[- ]changer|cornerstone|bedrock|testament|beacon|dive (deep|into)|deep[- ]dive|at its core|in essence|in today's|ever-evolving|it's worth|worth noting|importantly|notably|interestingly|crucially|significantly|arguably|ultimately|undoubtedly|remember that|keep in mind|bear in mind|think of (it|this) as|acts? as a|serves? as a|plays? a (key|crucial|vital|central|critical) role|is (key|central|critical|essential) to)\b/i],
-  ["hedge", /\b(may want to|might want to|you may|you might|could potentially|potentially|arguably|generally speaking|in most cases|typically|it is (likely|possible) that|should (generally|typically|usually)|tends? to|kind of|sort of|more or less|somewhat|perhaps|maybe|seems? to|appears? to|hopefully|ideally)\b/i],
+  ["filler", /\b(in order to|for the purpose of|it is (important|worth) (to )?not(e|ing)|note that|please note|it should be noted|needless to say|as (you can|we) (can )?see|basically|essentially|actually|simply|just|easily|of course|obviously|clearly|(?<!the )very|really|quite|somewhat|fairly|a (little|bit|number of|variety of|range of)|the fact that|at this point in time|in the event that|in terms of|with regard to|with respect to|due to the fact|on the other hand|going forward|at the end of the day|when it comes to|first and foremost)\b/i],
+  ["self-praise", /\b(robust|seamless(ly)?|elegant(ly)?|comprehensive(ly)?|powerful|cutting[- ]edge|state[- ]of[- ]the[- ]art|best[- ]in[- ]class|world[- ]class|intuitive|effortless(ly)?|beautiful(ly)?|cleanly|clean (and|code|design|interface|api|solution|abstraction|architecture|separation)|gracefully|nicely|neatly|perfectly|blazing(ly)?[- ]fast|lightning[- ]fast|highly|truly|incredibly|extremely|delightful|clever|sophisticated|efficiently|first-class)\b/i],
+  ["ai-vocabulary", /\b(delve|delves|delving|leverage[sd]?|leveraging|utili[sz]e[sd]?|utili[sz]ing|utili[sz]ation|facilitate[sd]?|streamline[sd]?|streamlining|empower(s|ed|ing)?|harness(es|ed|ing)? (the|its|their|our|your) (full )?(power|potential|capabilit\w+)|unlock(s|ed|ing)? (the |its |their |new |your )?(full )?(power|potential|value|insights|possibilities)|elevate[sd]?|enhance[sd]?|enhancing|foster(s|ed|ing)?|underpin(s|ned|ning)?|pivotal|crucial|vital|paramount|holistic|synerg(y|ies|istic)|tapestry|landscape|realm of|journey|navigat(e|es|ing) (the )?(complex\w*|challenges|landscape|world|intricacies)|orchestrate[sd]?|encompass(es|ed|ing)?|multifaceted|nuanced|meticulous(ly)?|intricate|myriad|plethora|bespoke|ecosystem|paradigm|game[- ]changer|cornerstone|bedrock|testament|beacon|dive (deep|into)|deep[- ]dive|at its core|in essence|in today's|ever-evolving|it's worth|worth noting|importantly|notably|interestingly|crucially|significantly|arguably|ultimately|undoubtedly|remember that|keep in mind|bear in mind|think of (it|this) as|acts? as a|serves? as a|plays? a (key|crucial|vital|central|critical) role|is (key|central|critical|essential) to)\b/i],
+  ["hedge", /\b(may want to|might want to|(?<!what )you may(?! not)|you might|could potentially|potentially|arguably|generally speaking|in most cases|typically|it is (likely|possible) that|should (generally|typically|usually)|tends? to|(?<!\b(what|which|this|that|the|a|each|any|every|same|one|some|another|new|other) )(kind|sort) of|more or less|somewhat|perhaps|maybe|seems? to|appears? to|hopefully|ideally)\b/i],
   ["narration", /\b(this (function|method|class|module|file|component|hook|type|interface|helper|utility|script|section|document|page|guide) (is|will|does|provides|contains|describes|handles|implements|defines|represents|exposes|is responsible)|is responsible for|is used to|is designed to|is intended to|is meant to|allows? (you|us|the user|users|callers?) to|enables? (you|us|the user|users) to|helps? (you|us|to)|lets? (you|us)|makes? it (possible|easy|easier|simple) to|provides? (a|the) (ability|way|means) to|in this (section|document|file|guide|module),?|the following (section|code|function|snippet)|as (mentioned|described|noted|discussed|shown) (above|below|earlier|previously)|see (above|below))\b/i],
-  ["change-narration", /\b(updated to|changed to|refactored|now (uses|returns|supports|handles|accepts|takes|calls|checks)|no longer|previously|used to|was (moved|renamed|changed|updated|added|removed)|has been (moved|renamed|changed|updated|added|removed|refactored)|new(ly)? (added|implementation)|added (support for|to support)|to (address|fix) (the )?(issue|bug|feedback|review|comment)|per (the )?(review|feedback|discussion)|as (requested|discussed|per))\b/i],
+  ["change-narration", /\b(updated to|changed to|refactored|now (uses|returns|supports|handles|accepts|takes|calls|checks)|no longer(?! than)|previously|(?<!\b(is|are|be|was|were|been|being|can|get) |\()used to|was (moved|renamed|changed|updated|added|removed)|has been (moved|renamed|changed|updated|added|removed|refactored)|new(ly)? (added|implementation)|added (support for|to support)|to (address|fix) (the )?(issue|bug|feedback|review|comment)|per (the )?(review|feedback|discussion)|as (requested|discussed|per))\b/i],
   ["restating-code", /^\s*(\/\/|#|\*|\/\*+|<!--)?\s*(increment|decrement|set|get|return|returns|check|checks|call|calls|create|creates|initiali[sz]e|loop (over|through)|iterate (over|through)|import|define|declare|assign|log|print|throw|catch|if|else|otherwise|handle) (the |a |an )?[\w.]+( (to|from|of|by|for) [\w.]+)?\.?\s*(-->|\*\/)?\s*$/i],
   ["second-person-marketing", /\b(you'll (love|find|see|notice|appreciate)|we (are|'re) (excited|proud|happy|pleased|thrilled)|feel free to|don't hesitate|happy (coding|hacking)|enjoy!|good luck|have fun|welcome to|thank you for|thanks for)\b/i],
   ["antithesis", /\b(not (just|only|merely|simply) .{2,60}?,? but (also )?|isn't (just|only|about) .{2,40} — it's|rather than (just|simply|merely)|is more than (just )?a|goes beyond|beyond (just|simply|merely))/i],
   ["rhetorical-question", /^\s*(\/\/|#|\*|<!--)?\s*(why|what|how|when|where|who|so what|ever wonder|wondering|want to|need to|looking for)\b[^?]{2,80}\?\s*$/i],
   ["rule-of-three", /\b(\w+(ly|ive|ful|able|ible|ous|al|ent|ant|ic|less)), (\w+(ly|ive|ful|able|ible|ous|al|ent|ant|ic|less)),? (and|or) \w+\b/i],
-  ["em-dash", /\s—\s|—|\s–\s|\s--\s/],
+  ["em-dash", /\s—\s|—|\s–\s|(?<!\b(?:npm|npx|pnpm|yarn|node|git|docker|cargo)\b.*)(?<=\w)\s--\s(?=\w)/],
   ["exclamation", /[A-Za-z)]!(?!=)/],
   ["please", /\bplease\b/i],
   ["ensure", /\bensur(e|es|ed|ing)\b/i],
-  ["allow-enable", /\b(allow|allows|allowing|enable|enables|enabling)\b/i],
-  ["etc", /\b(etc\.?|and so on|and more|among others|and the like)\b/i],
-  ["gerund-heading", /^\s*#{1,6}\s+\w+ing\b/],
+  ["allow-enable", /\b(allow|allows|allowing|enable|enables|enabling)\b(?!-)/i],
+  ["etc", /\b(etc\.?|and so on|(?<!more )and more(?=\s*([.,;:)!]|$))|among others|and the like)\b/i],
+  ["gerund-heading", /^\s*#{1,6}\s+(?!(?:reasoning|pricing|billing|logging|caching|testing|monitoring|troubleshooting|onboarding|contributing|licensing|routing|streaming|training|engineering|versioning|networking|scheduling|warning|finding|setting|meeting|string|thing|nothing|everything|remaining|existing|missing|supporting|underlying|following|during)\b)\w+ing\b/i],
   ["long-sentence", /(?:^|[.!?]\s+)(?:[`\w[\]()/-]+[^\w.!?`\[\]()/-]+){28,}[`\w[\]()/-]+[.!?]/],
   ["bold-lead-in", /^\s*[-*]\s+\*\*[^*]+\*\*[:\s]/],
-  ["noun-cluster", /\b([A-Z][a-z]+ ){3,}[A-Z][a-z]+\b/],
-  ["parenthetical", /\((e\.g\.|i\.e\.|for example|such as|see |note)/i],
+  ["parenthetical", /\((e\.g\.|i\.e\.)/i],
   // Leak indicators: words that usually mean an implementation detail is in a public description.
-  ["leak", /\b(database|db|table|column|row|index|cache[sd]?|caching|redis|postgres(ql)?|sql|typeorm|prisma|migration|resolver|loader|dataloader|service|repository|entity|entities|queue|job|worker|cron|bullmq|kafka|lambda|internal(ly)?|legacy|deprecated in favou?r|ticket|jira|PR|pull request|issue #|refactor|hack|workaround|for now|temporary|temporarily|in the future|eventually|TODO|FIXME|the UI|the frontend|the client|the backend|the server|on the server|server[- ]side|client[- ]side|under the hood|behind the scenes|we|our|us|the team|staff)\b/i],
-  ["tech-leak", /\b(database|db|sql|postgres(ql)?|redis|resolver|graphql|api|endpoint|server|backend|frontend|client|cache|queue|worker|cron|job|migration|typeorm|prisma|lambda|entity|dataloader|token|jwt|payload|request|response|status code|[45]\d\d|timeout|null|undefined|NaN|exception|stack trace|stacktrace|error code|internal)\b/i],
+  ["leak", /\b(database|db|table|column|row|(database|unique|composite|search|vector) index|cache[sd]?|caching|redis|postgres(ql)?|sql|typeorm|prisma|migration|resolver|loader|dataloader|service|repository|entity|entities|queue|job|worker|cron|bullmq|kafka|lambda|internal(ly)?|legacy|deprecated in favou?r|ticket|jira|PR|pull request|issue #|refactor|hack|workaround|for now|temporary|temporarily|in the future|eventually|TODO|FIXME|the UI|the frontend|the client|the backend|the server|on the server|server[- ]side|client[- ]side|under the hood|behind the scenes|we|our|us|the team|staff)\b/i],
+  ["tech-leak", /\b(database|db|sql|postgres(ql)?|redis|resolver|graphql|api|endpoint|server|backend|frontend|cache|queue|worker|cron|migration|typeorm|prisma|lambda|entity|dataloader|token|jwt|payload|status code|[45]\d\d|timeout|null|undefined|NaN|exception|stack trace|stacktrace|error code|internal)\b/i],
   ["ui-blame", /\b(you (entered|provided|forgot|failed|must|need to|didn't|did not)|invalid|illegal|forbidden|mandatory|fatal|oops|whoops|uh-oh|sorry|something went wrong|an error (has )?occurred|unexpected error|unknown error|failed to|error:)\b/i],
 ];
 
 // Which tells apply to which candidate kinds.
 const KIND_TELLS = {
-  "doc": new Set(["filler", "self-praise", "ai-vocabulary", "hedge", "narration", "change-narration", "second-person-marketing", "antithesis", "rhetorical-question", "rule-of-three", "em-dash", "exclamation", "please", "ensure", "allow-enable", "etc", "gerund-heading", "long-sentence", "bold-lead-in", "noun-cluster", "parenthetical"]),
-  "comment": new Set(["filler", "self-praise", "ai-vocabulary", "hedge", "narration", "change-narration", "restating-code", "antithesis", "rhetorical-question", "rule-of-three", "em-dash", "exclamation", "please", "ensure", "allow-enable", "etc", "long-sentence", "noun-cluster"]),
+  "doc": new Set(["filler", "self-praise", "ai-vocabulary", "hedge", "narration", "change-narration", "second-person-marketing", "antithesis", "rhetorical-question", "rule-of-three", "em-dash", "exclamation", "please", "ensure", "allow-enable", "etc", "gerund-heading", "long-sentence", "bold-lead-in", "parenthetical"]),
+  "comment": new Set(["filler", "self-praise", "ai-vocabulary", "hedge", "narration", "change-narration", "restating-code", "antithesis", "rhetorical-question", "rule-of-three", "em-dash", "exclamation", "please", "ensure", "allow-enable", "etc", "long-sentence"]),
   "comment-inline": new Set(["filler", "self-praise", "ai-vocabulary", "hedge", "narration", "change-narration", "restating-code", "em-dash", "please", "ensure", "etc"]),
   "schema-description": new Set(["filler", "self-praise", "ai-vocabulary", "hedge", "narration", "change-narration", "antithesis", "rule-of-three", "em-dash", "exclamation", "please", "ensure", "allow-enable", "etc", "long-sentence", "parenthetical", "leak"]),
   "ui-text": new Set(["filler", "self-praise", "ai-vocabulary", "hedge", "exclamation", "please", "etc", "tech-leak", "ui-blame", "em-dash"]),
   "ui-text?": new Set(["filler", "self-praise", "exclamation", "please", "tech-leak", "ui-blame"]),
 };
 
+// The text a tell applies to: without the delimiters of a description or string, and with code spans, link targets and
+// quoted text replaced, because a quoted word is mentioned rather than used.
+function lintText({ kind, prose }) {
+  const text = prose.trim().replace(/^(?:"""|'''|["'`])|(?:"""|'''|["'`])$/g, "").replace(/(`+)[^`].*?\1/g, "CODE").replace(/\]\([^)]*\)/g, "]");
+  return kind.startsWith("ui-text") ? text : text.replace(/"[^"]{1,120}"|“[^”]{1,120}”|(?<![\w)])'[^']{1,120}'(?!\w)/g, "QUOTE");
+}
+
 function lintCandidate(candidate) {
   const applicable = KIND_TELLS[candidate.kind] ?? new Set();
   const hits = [];
+  const text = lintText(candidate);
   for (const [name, pattern] of TELLS) {
     if (!applicable.has(name)) continue;
-    const m = pattern.exec(candidate.prose);
+    const m = pattern.exec(text);
     if (m) hits.push({ tell: name, match: m[0].length > 60 ? `${m[0].slice(0, 60)}…` : m[0] });
   }
   return hits;

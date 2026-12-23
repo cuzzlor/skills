@@ -2,7 +2,7 @@
 name: pr-tidy
 description: Tidy the prose in a branch's changes, or in any set of files chosen by path or glob. Inventories the Markdown docs, code comments, doc comments, public API schema descriptions (GraphQL SDL, code-first builders, OpenAPI) and user-facing UI text in scope, checks each against the code for accuracy, then rewrites it in plain technical English (short sentences, active voice, one term per concept), removes mannered prose, and strips implementation details from public descriptions. Use before opening a PR, or when asked to "tidy the docs and comments", "remove mannered prose", "review the wording in this branch", "check the schema descriptions", "tidy all the schema.graphql files except X", or "/pr-tidy".
 argument-hint: [--base <ref>] [--committed] [--whole-files] [--all] [--report-only] [-- <pathspec>...]
-allowed-tools: Bash(node:*), Bash(git diff:*), Bash(git log:*), Bash(git status:*), Read, Edit, Write, Grep, Glob, Agent
+allowed-tools: Bash(node:*), Bash(git diff:*), Bash(git log:*), Bash(git status:*), Bash(git ls-files:*), Read, Edit, Write, Grep, Glob, Agent
 ---
 
 # pr-tidy
@@ -24,7 +24,9 @@ Copy this checklist into your working notes and tick each item as you go:
 node ${CLAUDE_SKILL_DIR}/scripts/gather.mjs $ARGUMENTS
 ```
 
-It prints a digest: scope, the branch's commits, a table of changed files with prose, and lint hit counts. It also writes `candidates.md` (every prose line with its number, kind and lint hits) and `inventory.json` to the directory it names. Keep the directory path.
+When the user gave words instead of options ("the docs folder", "all the schema files"), do not pass them to the script. Translate them into options with the table below.
+
+The script prints a digest: scope, the branch's commits, a table of changed files with prose, and lint hit counts. It also writes `candidates.md` (every prose line with its number, kind and lint hits) and `inventory.json` to the directory it names. Keep the directory path.
 
 Defaults: base is `origin/HEAD`, scope is committed plus staged, unstaged and untracked changes, and only added or changed lines are in scope. `--committed` limits scope to commits. `--whole-files` puts every line of each changed file in scope. `--report-only` means report findings and change nothing. Anything after `--` is a git pathspec that narrows the diff.
 
@@ -48,7 +50,7 @@ In branch mode, read the commit subjects in the digest. They tell you the intent
 
 Always read `references/style.md`. Then read the reference for each category the digest lists:
 
-| Digest category or kind | Reference |
+| Kind of prose line in the digest | Reference |
 | --- | --- |
 | `comment`, `inline comment` | `references/comments.md` |
 | `doc` | `references/docs.md` |
@@ -60,6 +62,8 @@ Also look for a project style guide (`CLAUDE.md`, `CONTRIBUTING.md`, `docs/style
 ## 3. Accuracy pass
 
 Work through `candidates.md` file by file, in the order given. Read the file itself around each candidate; the candidate line is a pointer, not the unit of work. The unit of work is the whole comment, description, paragraph or string.
+
+`candidates.md` lists at most 400 prose lines for a file. When the digest marks a file "(truncated)", work through the listed lines, then read the rest of the file from the last listed line and treat its prose the same way. The lint counts in step 7 leave out those lines. If you do not cover them, say so in the report.
 
 For each passage, read the code it describes and answer: is this still true after the change? Check names, defaults, units, failure modes, ordering, nullability and every claim about behaviour. Verify against the code, not against other prose. When a passage is wrong, fix it so it matches the code, or delete it. Record every accuracy fix; the report lists them separately because they change meaning.
 
@@ -83,13 +87,11 @@ In branch mode, a neighbouring passage outside the diff may be plainly mannered 
 
 ## 5. Public API pass
 
-Every description in a public schema is a contract with a consumer who cannot see the code. Apply `references/schema.md` to each `schema` candidate: SDL block strings, `description:` in code-first builders, `@deprecated(reason:)`, OpenAPI `summary` and `description`, and `.proto` doc comments.
-
-Remove what a consumer cannot use or must not depend on. That includes service, table, cache, queue and resolver names, which UI screen reads the field, ticket numbers, the word "legacy", and how the value is computed. Keep what the consumer needs: meaning, units, format, what null means, ordering, limits, permissions, and the replacement for a deprecated field. Treat every schema as public unless the project says which schemas are internal.
+Apply `references/schema.md` to each `schema` candidate. The reader is an API consumer who cannot see the code, so keep what they need to use the API and remove how it is built. Treat every schema as public unless the project says which schemas are internal.
 
 ## 6. UI text pass
 
-Apply `references/ui-text.md` to each `ui text` candidate. `ui text?` is a weak guess; confirm the string reaches a user before you edit it. Error messages say what happened and what to do next, in the user's terms. Remove technical terms, blame, apologies and exclamation marks. Button labels are verbs. Keep placeholders, interpolation tokens and i18n keys exactly as they are.
+Apply `references/ui-text.md` to each `ui text` candidate. `ui text?` is a weak guess: confirm that the string reaches a user before you edit it. Keep placeholders, interpolation tokens and i18n keys exactly as they are.
 
 ## 7. Check
 
@@ -123,7 +125,20 @@ In `--report-only` mode, the report replaces the edits: list each proposed chang
 
 ## Large scopes
 
-When the digest lists more than about fifteen files with prose, which is common in `--all` mode, split the files across `general-purpose` subagents. Give each a disjoint list of files. Tell each to read `references/style.md` plus the relevant references, follow steps 3 to 6 for its files only, and reply with its accuracy fixes and unresolved items. Launch them in one message. Then run step 7 and write the report yourself. Never let two agents edit the same file.
+When the digest lists more than about fifteen files with prose, which is common in `--all` mode, split the files across `general-purpose` subagents.
+
+First write a short term list, so that agents working apart use the same words: each domain concept that several files name, the one term to use for it, and the repository's spelling variant. Take the terms from the code and the main docs.
+
+A subagent starts with none of this context and does not know where the skill is. Launch them in one message, and put this in each prompt:
+
+- the absolute path of the repository, and a list of files that no other agent has;
+- the absolute path of `candidates.md`, with the instruction to read only the sections for its files, including their entries under "Possibly stale passages";
+- these paths: `${CLAUDE_SKILL_DIR}/SKILL.md`, to follow steps 3 to 6, `${CLAUDE_SKILL_DIR}/references/style.md`, and the references that its kinds of prose need;
+- the term list, and the commit subjects in branch mode;
+- in `--report-only` mode, that it must not edit any file;
+- what to reply with: counts of passages deleted, shortened and rewritten, accuracy fixes, public API changes, the stale passages it checked, and anything unresolved, each as `path:line`.
+
+Give files that hold only possibly stale passages to an agent too, or check them yourself. Then run step 7 and write the report yourself. Never let two agents edit the same file.
 
 ## Troubleshooting
 
