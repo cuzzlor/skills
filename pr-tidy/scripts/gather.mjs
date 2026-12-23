@@ -13,11 +13,14 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { changedDeclarations, codeNames, isHistory, namePattern, staleComments } from "./stale.mjs";
 import { codeTokens, tokenize } from "./tokenize.mjs";
 
 const MAX_BUFFER = 256 * 1024 * 1024;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_CANDIDATE_LINES_PER_FILE = 400;
+const MAX_NAMES = 400;
+const MAX_MENTIONS_PER_NAME = 10;
 
 const HELP = `pr-tidy gather — inventory the prose in this branch's changes.
 
@@ -38,7 +41,7 @@ Options:
   --json            print inventory.json instead of digest.md
 
 Pathspec: git syntax. '*' also matches '/', so '*schema.graphql' matches at any depth; ':!dir' or ':(exclude)dir'
-excludes; quote globs so the shell does not expand them. Example: --all -- '*schema.graphql' ':!api/src/schema'
+excludes; paths are relative to the current directory, and ':/' is the repository root; quote globs so the shell does not expand them. Example: --all -- '*schema.graphql' ':!api/src/schema'
 `;
 
 function fail(message) {
@@ -111,31 +114,30 @@ function repoRoot() {
 }
 
 function resolveBase(cwd, requested) {
-  const candidates = [];
-  if (requested) candidates.push(requested);
-  const originHead = run("git", ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], { cwd, allowFail: true });
-  if (originHead) candidates.push(originHead.trim());
-  if (!requested) {
-    const gh = run("gh", ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"], { cwd, allowFail: true });
-    if (gh && gh.trim()) candidates.push(`origin/${gh.trim()}`, gh.trim());
-    candidates.push("origin/main", "main", "origin/master", "master");
-  }
-  for (const candidate of candidates) {
-    if (run("git", ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`], { cwd, allowFail: true })) return candidate;
-  }
-  fail(requested ? `could not resolve --base ${requested}` : "could not determine a base branch; pass --base <ref>");
+  const resolves = (ref) => run("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd, allowFail: true }) !== null;
+  if (requested) return resolves(requested) ? requested : fail(`could not resolve --base ${requested}`);
+  const originHead = run("git", ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], { cwd, allowFail: true })?.trim();
+  if (originHead && resolves(originHead)) return originHead;
+  const gh = run("gh", ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"], { cwd, allowFail: true })?.trim();
+  const candidates = [...(gh ? [`origin/${gh}`, gh] : []), "origin/main", "main", "origin/master", "master"];
+  return candidates.find(resolves) ?? fail("could not determine a base branch; pass --base <ref>");
 }
 
-function treeFiles(cwd, pathspec) {
-  const out = run("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...pathspec], { cwd }) ?? "";
-  const files = new Map();
-  for (const file of out.split("\0")) if (file) files.set(file, { status: "tree" });
-  return files;
+// Selection commands run in the directory the user ran the script from, so that their pathspecs resolve there. Without
+// an including pathspec the scope is the whole repository.
+function selection(cwd, prefix, pathspec) {
+  const excludesOnly = pathspec.every((p) => /^:(?:[!^]|\([^)]*\bexclude\b)/.test(p));
+  return { cwd: path.join(cwd, prefix), pathspec: excludesOnly ? [":/", ...pathspec] : pathspec };
 }
 
-function changedFiles(cwd, mergeBase, committed, pathspec) {
+function treeFiles({ cwd, pathspec }) {
+  const out = run("git", ["ls-files", "-z", "--full-name", "--cached", "--others", "--exclude-standard", "--", ...pathspec], { cwd });
+  return new Map(out.split("\0").filter(Boolean).map((file) => [file, { status: "tree" }]));
+}
+
+function changedFiles({ cwd, pathspec }, mergeBase, committed) {
   const target = committed ? ["HEAD"] : [];
-  const out = run("git", ["diff", "--name-status", "-z", "-M", mergeBase, ...target, "--", ...pathspec], { cwd }) ?? "";
+  const out = run("git", ["diff", "--name-status", "-z", "-M", "--no-relative", mergeBase, ...target, "--", ...pathspec], { cwd });
   const files = new Map();
   const fields = out.split("\0");
   for (let i = 0; fields[i]; ) {
@@ -149,22 +151,26 @@ function changedFiles(cwd, mergeBase, committed, pathspec) {
 }
 
 function untrackedFiles(cwd, pathspec = []) {
-  return run("git", ["ls-files", "-z", "--others", "--exclude-standard", "--", ...pathspec], { cwd }).split("\0").filter(Boolean);
+  return run("git", ["ls-files", "-z", "--full-name", "--others", "--exclude-standard", "--", ...pathspec], { cwd }).split("\0").filter(Boolean);
 }
 
-// Line numbers (in the new file) that the diff added or changed.
-function addedLines(cwd, mergeBase, committed, file, from) {
+// The lines (in the new file) that the diff added or changed, and the lines after which it deleted code.
+function changedLines(cwd, mergeBase, committed, file, from) {
   const target = committed ? ["HEAD"] : [];
   const out = run("git", ["--literal-pathspecs", "diff", "-U0", "-M", "--no-color", "--no-ext-diff", mergeBase, ...target, "--", ...(from ? [from] : []), file], { cwd, allowFail: true }) ?? "";
-  const lines = new Set();
+  const added = new Set();
+  const removedAfter = new Set();
+  let deletion = null;
   for (const line of out.split("\n")) {
     const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
-    if (!m) continue;
-    const start = Number(m[1]);
-    const count = m[2] === undefined ? 1 : Number(m[2]);
-    for (let n = start; n < start + count; n++) lines.add(n);
+    if (m) {
+      const start = Number(m[1]);
+      const count = m[2] === undefined ? 1 : Number(m[2]);
+      for (let n = start; n < start + count; n++) added.add(n);
+      deletion = count === 0 ? start : null;
+    } else if (deletion !== null && /^-\s*(?!\/\/|#|\*|\/\*|"""|--)\S/.test(line)) removedAfter.add(deletion);
   }
-  return lines;
+  return { added, removedAfter };
 }
 
 function branchCommits(cwd, mergeBase) {
@@ -388,20 +394,23 @@ function readWorkingFile(cwd, file, committed) {
 }
 
 function buildInventory(cwd, opts, previous) {
-  const base = opts.base ?? previous?.base ?? null;
-  const baseRef = previous ? base : resolveBase(cwd, base);
+  const all = opts.all || previous?.all || false;
   const head = run("git", ["rev-parse", "HEAD"], { cwd }).trim();
-  const mergeBase = previous?.mergeBase ?? run("git", ["merge-base", baseRef, "HEAD"], { cwd, allowFail: true })?.trim() ?? head;
+  const base = previous ? previous.base : all ? null : resolveBase(cwd, opts.base);
+  const mergeBase = previous ? previous.mergeBase : all ? null
+    : run("git", ["merge-base", base, "HEAD"], { cwd, allowFail: true })?.trim()
+      || fail(`${base} and HEAD have no common commit; in a shallow clone, run git fetch --unshallow`);
   const branch = run("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd }).trim();
   // Edits land in the working tree, so the second inventory reads it even when the first read HEAD.
   const committed = !previous && opts.committed;
-  const all = opts.all || previous?.all || false;
   const wholeFiles = all || opts.wholeFiles || previous?.wholeFiles || false;
   const pathspec = opts.pathspec.length ? opts.pathspec : previous?.pathspec ?? [];
+  const prefix = previous ? previous.prefix : run("git", ["rev-parse", "--show-prefix"]).trim();
+  const scope = selection(cwd, prefix, pathspec);
 
   const files = [];
   let skipped = 0;
-  const selected = all ? treeFiles(cwd, pathspec) : changedFiles(cwd, mergeBase, committed, pathspec);
+  const selected = all ? treeFiles(scope) : changedFiles(scope, mergeBase, committed);
   const known = previous?.committed ? new Set(previous.files.map((f) => f.file)) : null;
   for (const [file, meta] of selected) {
     if (known && !known.has(file)) continue;
@@ -410,7 +419,7 @@ function buildInventory(cwd, opts, previous) {
     const classification = classifyFile(file);
     const content = readWorkingFile(cwd, file, committed && !all);
     if (content === null) { skipped++; continue; }
-    const added = meta.untracked || wholeFiles ? null : addedLines(cwd, mergeBase, committed, file, meta.from);
+    const added = meta.untracked || wholeFiles ? null : changedLines(cwd, mergeBase, committed, file, meta.from).added;
     const inScope = added ? (n) => added.has(n) : () => true;
     let candidates = extractCandidates(file, content, inScope, classification);
     let truncated = false;
@@ -436,18 +445,106 @@ function buildInventory(cwd, opts, previous) {
     repo: cwd,
     branch,
     head,
-    base: baseRef,
+    base,
     mergeBase,
     committed,
     all,
     wholeFiles,
     reportOnly: opts.reportOnly,
     pathspec,
+    prefix,
     generatedAt: new Date().toISOString(),
     commits: all ? [] : branchCommits(cwd, mergeBase),
     files,
     skipped,
+    stale: previous ? previous.stale ?? [] : all ? [] : findStale(cwd, { mergeBase, committed, wholeFiles, selected, files, scope }),
   };
+}
+
+// Prose outside the diff that the diff may have made untrue. See stale.mjs.
+function findStale(cwd, { mergeBase, committed, wholeFiles, selected, files, scope }) {
+  const stale = [];
+  const oldNames = new Set();
+  const newNames = new Set();
+  const changedNames = new Set();
+  const goneFiles = new Map(); // base name to old path
+  for (const [file, meta] of selected) {
+    if (SKIP_PATTERN.test(file)) continue;
+    const ext = path.extname(file).toLowerCase();
+    const oldPath = meta.from ?? file;
+    if (meta.status === "D" || (meta.status === "R" && path.basename(oldPath) !== path.basename(file))) goneFiles.set(path.basename(oldPath), oldPath);
+    if (classifyFile(file).categories.has("docs") || isI18nResource(file) || TEST_PATTERN.test(file)) continue;
+    const before = meta.status === "A" ? null : run("git", ["show", `${mergeBase}:${oldPath}`], { cwd, allowFail: true });
+    const oldSpans = before && before.length <= MAX_FILE_BYTES && tokenizeFile(oldPath, before);
+    if (oldSpans) for (const name of codeNames(before, oldSpans, path.extname(oldPath).toLowerCase())) oldNames.add(name);
+    const source = meta.status === "D" ? null : readWorkingFile(cwd, file, committed);
+    const spans = source && tokenizeFile(file, source);
+    if (!spans) continue;
+    for (const name of codeNames(source, spans, ext)) newNames.add(name);
+    if (meta.status === "A") continue;
+    const version = { source, spans, ext, ...changedLines(cwd, mergeBase, committed, file, meta.from) };
+    for (const name of changedDeclarations(version)) changedNames.add(name);
+    if (!wholeFiles) for (const s of staleComments(version)) stale.push({ file, ...s });
+  }
+
+  const removed = [...oldNames].filter((n) => !newNames.has(n));
+  const changed = [...changedNames].filter((n) => oldNames.has(n));
+  const names = new Set([...goneFiles.keys(), ...removed, ...changed].slice(0, MAX_NAMES));
+  if (!names.size) return stale;
+
+  // Read every file that contains one of the names. A name still used in code somewhere was not removed.
+  const grep = run("git", ["grep", "-l", "-z", "-I", "-F", ...(committed ? [] : ["--untracked"]), "-f", "-", ...(committed ? ["HEAD"] : []), "--"], { cwd, input: [...names].join("\n") + "\n", allowFail: true }) ?? "";
+  const pattern = namePattern(names);
+  const inUse = new Set();
+  const mentions = [];
+  const reviewed = new Map(files.map((f) => [f.file, new Set(f.candidates.map((c) => c.line))]));
+  const present = treeFiles({ cwd, pathspec: [":/"] });
+  const wanted = treeFiles(scope);
+  for (const file of present.keys()) if (goneFiles.has(path.basename(file)) && fs.existsSync(path.join(cwd, file))) inUse.add(path.basename(file));
+  for (const entry of grep.split("\0").filter(Boolean)) {
+    const file = committed ? entry.replace(/^HEAD:/, "") : entry;
+    if (SKIP_PATTERN.test(file)) continue;
+    const source = readWorkingFile(cwd, file, committed);
+    if (source === null) continue;
+    const isDoc = classifyFile(file).categories.has("docs");
+    const spans = isDoc ? null : tokenizeFile(file, source);
+    const lines = source.split("\n");
+    let line = 1;
+    let at = 0;
+    let next = 0;
+    for (const m of source.matchAll(pattern)) {
+      for (; at < m.index; at++) if (source[at] === "\n") line++;
+      while (spans && next < spans.length && spans[next].end <= m.index) next++;
+      const span = spans && spans[next]?.start <= m.index ? spans[next] : null;
+      const prose = isDoc || span?.type === "comment" || span?.type === "doc";
+      if (!prose) { if (!goneFiles.has(m[0])) inUse.add(m[0]); continue; }
+      if (!isHistory(file) && wanted.has(file) && !reviewed.get(file)?.has(line)) mentions.push({ file, line, isDoc, name: m[0], text: lines[line - 1].trim() });
+    }
+  }
+
+  const seen = new Map();
+  const perName = {};
+  const isRemoved = new Set(removed.filter((n) => !inUse.has(n)));
+  for (const { file, line, isDoc, name, text } of mentions) {
+    let reason;
+    if (goneFiles.has(name)) {
+      if (inUse.has(name)) continue;
+      reason = `names \`${name}\`, which was deleted or renamed`;
+    } else if (isRemoved.has(name)) reason = `names \`${name}\`, which is no longer in the code`;
+    else if (changedNames.has(name) && isDoc) reason = `names \`${name}\`, which changed`;
+    else continue;
+    const key = `${file}:${line}`;
+    if (seen.has(key)) { if (!seen.get(key).reason.includes(`\`${name}\``)) seen.get(key).reason += `; ${reason}`; continue; }
+    perName[name] = (perName[name] ?? 0) + 1;
+    if (perName[name] > MAX_MENTIONS_PER_NAME) continue;
+    const entry = { file, line, endLine: line, text, reason };
+    seen.set(key, entry);
+    stale.push(entry);
+  }
+  for (const [name, n] of Object.entries(perName)) {
+    if (n > MAX_MENTIONS_PER_NAME) stale.push({ file: null, name, more: n - MAX_MENTIONS_PER_NAME });
+  }
+  return stale;
 }
 
 // Records the state before any edit: HEAD, plus a blob for each file that differs from it or is untracked. The blobs go
@@ -500,14 +597,15 @@ function renderDigest(inv, dir) {
   lines.push(`# pr-tidy inventory`);
   lines.push("");
   lines.push(`- Repo: \`${inv.repo}\``);
-  lines.push(`- Branch: \`${inv.branch}\` at \`${inv.head.slice(0, 10)}\`; base \`${inv.base}\` (merge-base \`${inv.mergeBase.slice(0, 10)}\`)`);
+  lines.push(`- Branch: \`${inv.branch}\` at \`${inv.head.slice(0, 10)}\`${inv.all ? " (the diff is ignored in --all mode)" : `; base \`${inv.base}\` (merge-base \`${inv.mergeBase.slice(0, 10)}\`)`}`);
   lines.push(`- Mode: ${inv.reportOnly ? "report only (no edits)" : "edit"}`);
   lines.push(inv.all
     ? `- Scope: whole tree, every line of each file matching pathspec ${inv.pathspec.join(" ")}`
     : `- Scope: ${inv.committed ? "committed changes only" : "committed + staged + unstaged + untracked"}${inv.wholeFiles ? "; whole files" : "; added/changed lines only"}${inv.pathspec.length ? `; pathspec ${inv.pathspec.join(" ")}` : ""}`);
-  if (inv.all) lines.push(`- Branch: \`${inv.branch}\` (the diff is ignored in --all mode)`);
   lines.push(`- Files: ${inv.files.length} reviewed, ${inv.files.filter((f) => f.candidates.length).length} with prose, ${inv.skipped} skipped (generated, binary, lockfiles)`);
   lines.push(`- Prose lines: ${totalCandidates} (${summariseKinds(kindTotals)}); lint hits: ${totalHits}`);
+  const stale = inv.stale.filter((s) => s.file);
+  if (!inv.all) lines.push(`- Possibly stale passages outside the diff: ${stale.length}${stale.length ? ` in ${new Set(stale.map((s) => s.file)).size} files` : ""}`);
   lines.push(`- Categories present: ${[...categories].sort().join(", ") || "none"}`);
   lines.push(`- Detail: \`${path.join(dir, "candidates.md")}\` (prose lines with numbers and hits), \`${path.join(dir, "inventory.json")}\``);
   lines.push("");
@@ -552,6 +650,17 @@ function renderCandidates(inv) {
       const hits = c.hits.length ? `  ⟵ ${c.hits.map((h) => `${h.tell}: "${h.match}"`).join("; ")}` : "";
       lines.push(`${String(c.line).padStart(5)} [${KIND_LABEL[c.kind] ?? c.kind}] ${c.text}${hits}`);
     }
+    lines.push("");
+  }
+  if (inv.stale.length) {
+    lines.push("# Possibly stale passages", "", "The diff did not touch these. Check each for accuracy only, and leave it alone when it is still true.", "");
+    let file = null;
+    const entries = inv.stale.filter((s) => s.file).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+    for (const s of entries) {
+      if (s.file !== file) { lines.push(`${file ? "\n" : ""}## ${s.file}`, ""); file = s.file; }
+      lines.push(`${String(s.line).padStart(5)} ${clip(s.text, 300)}  ⟵ ${s.reason}`);
+    }
+    for (const s of inv.stale.filter((e) => !e.file)) lines.push("", `… ${s.more} more lines name \`${s.name}\`; search for it.`);
     lines.push("");
   }
   return lines.join("\n") + "\n";

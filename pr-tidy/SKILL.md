@@ -38,9 +38,9 @@ Defaults: base is `origin/HEAD`, scope is committed plus staged, unstaged and un
 | the UI's error messages | `--all -- 'ui/src/*.tsx' 'ui/src/locales'` |
 | this branch's changes under `api/` only | `-- api` |
 
-Git pathspec rules: `*` also matches `/`, so `'*schema.graphql'` matches at any depth; `:!path` or `:(exclude)path` excludes; a bare directory means everything under it. Quote every glob. `--all` refuses to run without a pathspec; `-- .` means the whole repository, so confirm that is what the user wants before passing it.
+Git pathspec rules: `*` also matches `/`, so `'*schema.graphql'` matches at any depth; `:!path` or `:(exclude)path` excludes; a bare directory means everything under it. Paths are relative to the directory you run the script from; `:/` is the repository root. Quote every glob. `--all` refuses to run without a pathspec; `-- .` means the whole repository, so confirm that is what the user wants before passing it.
 
-If the script fails, relay its error and stop. If the digest reports zero prose lines, say so and stop.
+If the script fails, relay its error and stop. If the digest reports zero prose lines and zero possibly stale passages, say so and stop.
 
 In branch mode, read the commit subjects in the digest. They tell you the intent of the change, which you need to judge whether a comment or doc is still true. In `--all` mode there is no change to judge against; every passage is checked against the current code.
 
@@ -64,6 +64,8 @@ Work through `candidates.md` file by file, in the order given. Read the file its
 For each passage, read the code it describes and answer: is this still true after the change? Check names, defaults, units, failure modes, ordering, nullability and every claim about behaviour. Verify against the code, not against other prose. When a passage is wrong, fix it so it matches the code, or delete it. Record every accuracy fix; the report lists them separately because they change meaning.
 
 When a passage is right and the code is unclear, prefer the structural fix if it is small and local: a better name, a constant, a type. Otherwise keep the comment. Do not widen the change beyond the files in scope.
+
+Then work through the "Possibly stale passages" section at the end of `candidates.md`, if there is one. The diff did not touch these passages, but it changed the code they describe or something they name. Read each one against the new code. Fix it when it is no longer true. When it is still true, leave it exactly as it is: do not rewrite its wording, because that would widen the change. The list is a heuristic, so many entries will still be true, and a stale passage that names nothing specific will not be listed.
 
 ## 4. Rewrite pass
 
@@ -112,7 +114,7 @@ Do not commit. The user reviews the diff and commits.
 Keep the report short. It has these parts, in this order:
 
 1. One sentence: how many files edited, how many passages deleted, shortened or rewritten.
-2. **Accuracy fixes.** Each one, as `path:line` and one sentence on what was wrong. This is the section the user reads first.
+2. **Accuracy fixes.** Each one, as `path:line` and one sentence on what was wrong. Include the possibly stale passages you fixed, and give the number you checked. This is the section the user reads first.
 3. **Public API changes.** Each removed implementation detail, as `path:line`. Note any description you could not make consumer-safe without a decision from the user.
 4. **Not changed.** Lint hits you judged false positives (one clause each), passages outside scope you left for a follow-up, and anything you could not verify against the code.
 5. The check summary: prose lines and lint hits before and after, and the result of any project checks you ran.
@@ -126,6 +128,7 @@ When the digest lists more than about fifteen files with prose, which is common 
 ## Troubleshooting
 
 - **"could not determine a base branch"**: the repository has no `origin/HEAD` and `gh` cannot see it. Pass `--base origin/main` or the right ref.
+- **"have no common commit"**: usually a shallow clone. Run `git fetch --unshallow`, or pass a different `--base`.
 - **A generated file appears in the digest.** The script skips common generated paths. Pass a pathspec that excludes it, for example `-- . ':!src/generated'`, and tell the user.
 - **A glob matched nothing.** The shell expanded it, or the pattern needs a leading `*` to match at depth. Quote the glob and re-run; `git ls-files -- '<glob>'` shows what a pathspec selects.
 - **Line numbers in `candidates.md` drift after edits.** They are from the last gather. Re-run `--check` to refresh `candidates.md`, or read the file.

@@ -8,7 +8,7 @@ import { test } from "node:test";
 const SCRIPT = path.resolve(import.meta.dirname, "../scripts/gather.mjs");
 
 // A repository with `base` committed on main and `branch` committed on a feature branch.
-function repo(t, { base = {}, branch = {}, moves = [] } = {}) {
+function repo(t, { base = {}, branch = {}, moves = [], env = process.env } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pr-tidy-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dir = path.join(root, "repo");
@@ -25,7 +25,9 @@ function repo(t, { base = {}, branch = {}, moves = [] } = {}) {
     git("add", "-A");
     git("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "x", "--allow-empty");
   };
-  const script = (...args) => execFileSync("node", [SCRIPT, "--out", out, ...args], { cwd: dir, encoding: "utf8" });
+  const scriptIn = (sub, ...args) => execFileSync("node", [SCRIPT, "--out", out, ...args], { cwd: path.join(dir, sub), encoding: "utf8", stdio: "pipe", env });
+  const script = (...args) => scriptIn("", ...args);
+  const inventory = () => JSON.parse(fs.readFileSync(path.join(out, "inventory.json"), "utf8"));
   git("init", "-q", "-b", "main");
   write(base);
   commit();
@@ -35,7 +37,9 @@ function repo(t, { base = {}, branch = {}, moves = [] } = {}) {
   commit();
   return {
     dir, git, write,
-    gather: (...args) => { script("--base", "main", ...args); return JSON.parse(fs.readFileSync(path.join(out, "inventory.json"), "utf8")); },
+    root, script, inventory,
+    gather: (...args) => { script("--base", "main", ...args); return inventory(); },
+    gatherIn: (sub, ...args) => { scriptIn(sub, ...args); return inventory(); },
     check: () => script("--check"),
   };
 }
@@ -157,4 +161,117 @@ test("check: created and deleted files are reported", (t) => {
   const changes = section(r.check(), "Code changes");
   assert.match(changes, /- a\.ts: file deleted/);
   assert.match(changes, /\+ b\.ts: file created/);
+});
+
+const stale = (inventory) => inventory.stale.map((s) => `${s.file}:${s.line} ${s.reason}`);
+
+test("stale: an unchanged comment on changed code", (t) => {
+  const base = `// Retries three times.
+export function load() {
+  const n = 3
+
+  return n
+}
+
+// Unrelated.
+export function other() {}
+`;
+  const r = repo(t, { base: { "a.ts": base }, branch: { "a.ts": base.replace("return n", "return n + 1") } });
+  assert.deepEqual(stale(r.gather()), ["a.ts:1 describes code changed near line 5"]);
+  assert.deepEqual(stale(r.gather("--committed")), ["a.ts:1 describes code changed near line 5"]);
+});
+
+test("stale: deleted code, docstrings and multi-line signatures", (t) => {
+  const py = 'def load(a):\n    """Checks a, then loads."""\n    check(a)\n\n    return a\n\ndef b():\n    """Other."""\n    return 1\n';
+  const ts = "/** Loads it. */\nexport function loadThing(\n  a: number,\n) {\n  one()\n  two()\n}\n";
+  const inventory = repo(t, {
+    base: { "a.py": py, "b.ts": ts, "README.md": "Call loadThing first.\n" },
+    branch: { "a.py": py.replace("    check(a)\n", ""), "b.ts": ts.replace("  two()\n", "") },
+  }).gather();
+  assert.deepEqual(stale(inventory), ["a.py:2 describes code changed near line 2", "b.ts:1 describes code changed near line 5", "README.md:1 names `loadThing`, which changed"]);
+});
+
+test("stale: a comment on one member does not cover its siblings", (t) => {
+  const base = "export type Config = {\n  /** The version. */\n  version: string\n  port: number\n  host: string\n}\n";
+  const r = repo(t, { base: { "a.ts": base }, branch: { "a.ts": base.replace("host: string", "host: URL") } });
+  assert.deepEqual(stale(r.gather()), []);
+});
+
+test("stale: comment-only, import-only and new-file changes do not count", (t) => {
+  const base = 'import a from "a"\n// Runs it.\nrun()\n// Other.\n';
+  const r = repo(t, { base: { "a.ts": `// Header.\n${base}` }, branch: { "a.ts": `// Header.\n${base.replace('"a"', '"b"').replace("Other", "Another")}`, "b.ts": "// New file.\nf()\n" } });
+  assert.deepEqual(stale(r.gather()), []);
+});
+
+test("stale: docs and comments that name removed symbols, flags and files", (t) => {
+  const r = repo(t, {
+    base: {
+      "a.ts": 'export const oldName = 1\nexport const keptName = 2\nparse("--dry-run")\n',
+      "gone-file.ts": "f()\n",
+      "use.ts": "// Wraps oldName and keptName.\ng(x.keptName)\n",
+      "README.md": "Set `oldName`.\nSet `keptName`.\nPass --dry-run.\nPass --dry-run-all.\nSee gone-file.ts.\nmyoldName\n",
+      "decisions/1.md": "We chose oldName.\n",
+    },
+    branch: { "a.ts": 'export const freshName = 1\nparse("--check")\n' },
+    moves: [["gone-file.ts", "new-file.ts"]],
+  });
+  assert.deepEqual(stale(r.gather()).sort(), [
+    "README.md:1 names `oldName`, which is no longer in the code",
+    "README.md:3 names `--dry-run`, which is no longer in the code",
+    "README.md:5 names `gone-file.ts`, which was deleted or renamed",
+    "use.ts:1 names `oldName`, which is no longer in the code",
+  ]);
+});
+
+test("stale: lines the diff already covers are not repeated, and the pathspec applies", (t) => {
+  const base = { "a.ts": "export const oldName = 1\n", "x/a.md": "Uses oldName.\n", "y/b.md": "Uses oldName.\n" };
+  const r = repo(t, { base, branch: { "a.ts": "export const freshName = 1\n", "x/a.md": "Still uses oldName.\n" } });
+  assert.deepEqual(stale(r.gather()), ["y/b.md:1 names `oldName`, which is no longer in the code"]);
+  r.check();
+  assert.match(fs.readFileSync(path.join(r.root, "out", "candidates.md"), "utf8"), /# Possibly stale passages[^]*## y\/b\.md/);
+  assert.deepEqual(stale(r.gather("--", "a.ts", "x")), []);
+});
+
+test("base: a ref that does not resolve is an error, even when origin/HEAD exists", (t) => {
+  const r = repo(t);
+  r.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  r.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  assert.throws(() => r.script("--base", "nosuchref"), /could not resolve --base nosuchref/);
+});
+
+test("base: gh runs only when origin/HEAD is unset, and --all needs no base", (t) => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "pr-tidy-bin-"));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  const log = path.join(bin, "log");
+  fs.writeFileSync(path.join(bin, "gh"), `#!/bin/sh\necho called >> '${log}'\nexit 1\n`, { mode: 0o755 });
+  const r = repo(t, { branch: { "a.md": "Some words\n" }, env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
+  r.git("branch", "-m", "main", "trunk");
+  assert.deepEqual(lines(r.gatherIn("", "--all", "--", "*.md"), "a.md"), ["1 doc"]);
+  assert.match(r.check(), /Files edited since the first run: 0/);
+  assert.equal(fs.existsSync(log), false);
+  assert.throws(() => r.script(), /could not determine a base branch/);
+  assert.equal(fs.existsSync(log), true);
+  fs.rmSync(log);
+  r.git("update-ref", "refs/remotes/origin/trunk", "trunk");
+  r.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk");
+  assert.match(r.script(), /base `origin\/trunk`/);
+  assert.equal(fs.existsSync(log), false);
+});
+
+test("base: unrelated histories are an error", (t) => {
+  const r = repo(t);
+  r.git("checkout", "-q", "--orphan", "alone");
+  r.git("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "unrelated", "--allow-empty");
+  assert.throws(() => r.script("--base", "main"), /no common commit/);
+});
+
+test("pathspec: resolves from the current directory, and no pathspec means the whole repository", (t) => {
+  const r = repo(t, { branch: { "sub/b.md": "Sub words\n", "top.md": "Top words\n", "sub/skip.md": "Skip words\n" } });
+  r.write({ "untracked.md": "New words\n" });
+  const files = (inventory) => inventory.files.map((f) => f.file).sort();
+  assert.deepEqual(files(r.gatherIn("sub", "--all", "--", "b.md")), ["sub/b.md"]);
+  assert.match(r.check(), /Prose lines: 1 → 1/);
+  assert.deepEqual(files(r.gatherIn("sub", "--all", "--", ":/*.md", ":!skip.md")), ["sub/b.md", "top.md", "untracked.md"]);
+  assert.deepEqual(files(r.gatherIn("sub", "--base", "main")), ["sub/b.md", "sub/skip.md", "top.md", "untracked.md"]);
+  assert.deepEqual(files(r.gatherIn("sub", "--base", "main", "--", ":!skip.md")), ["sub/b.md", "top.md", "untracked.md"]);
 });
