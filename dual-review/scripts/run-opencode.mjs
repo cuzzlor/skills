@@ -81,8 +81,22 @@ function missingConfigEnv() {
   return [...names].filter((name) => !process.env[name]);
 }
 
+// A run cannot answer a permission prompt. opencode cancels the web search tool's prompt even under
+// --auto, emits an error event and exits 1, although the review continues. Deny the tool so the model
+// is not offered it; webfetch needs no prompt and stays available.
+function runEnv() {
+  let config = {};
+  try {
+    config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? "{}");
+  } catch {}
+  config.permission = { ...(config.permission ?? {}), websearch: "deny" };
+  // opencode takes its directory from PWD, which spawn's cwd option does not update. Without this the
+  // session opens in the directory this script was started from, and the reviewer reads that tree.
+  return { ...process.env, PWD: meta.reviewCwd, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) };
+}
+
 function launch(command, commandArgs) {
-  const options = { cwd: meta.reviewCwd, stdio: ["pipe", "pipe", "pipe"] };
+  const options = { cwd: meta.reviewCwd, env: runEnv(), stdio: ["pipe", "pipe", "pipe"] };
   const missing = missingConfigEnv();
   const shell = process.env.SHELL ?? "";
   const rc = shell.endsWith("zsh") ? "~/.zshrc" : shell.endsWith("bash") ? "~/.bashrc" : null;
@@ -92,7 +106,9 @@ function launch(command, commandArgs) {
   return spawn(shell, ["-c", `source ${rc} >/dev/null 2>&1; exec ${quoted}`], options);
 }
 
-const args = ["run", "--format", "json", "--agent", "plan", "--auto", "-m", model];
+// --standalone starts a private server, which reads OPENCODE_CONFIG_CONTENT; the background service
+// ignores it.
+const args = ["run", "--standalone", "--format", "json", "--agent", "plan", "--auto", "-m", model];
 note(`starting ${bin} ${args.join(" ")} in ${meta.reviewCwd}`);
 
 const child = launch(bin, args);
@@ -127,7 +143,7 @@ readline.createInterface({ input: child.stdout }).on("line", (line) => {
   }
   const part = event?.part;
   if (event?.type === "error") {
-    eventError = event.error?.data?.message ?? event.error?.name ?? "unknown error";
+    eventError = event.error?.data?.message ?? event.error?.message ?? event.error?.name ?? "unknown error";
     note(`error event: ${eventError}`);
   } else if (event?.type === "tool_use" && part?.tool) {
     note(`tool: ${part.tool}`);
@@ -149,10 +165,13 @@ child.on("close", (code) => {
   const finalText = messageText.join("\n").trim();
   if (spawnError?.code === "ENOENT" || code === 127) skip(`${bin} CLI not found on PATH; set LITELLM_BASE_URL to use the LiteLLM backend instead`);
   if (timedOut) skip(`timed out after ${timeoutMinutes} minutes`);
-  if (code !== 0 || !finalText) {
+  // An error event does not end the run: opencode reports it and the model carries on. Keep the review
+  // whenever a final response arrived.
+  if (!finalText) {
     const detail = eventError || stderr.trim().split("\n").slice(-5).join("\n") || (code === 0 ? "no final response" : `exit code ${code}`);
     skip(detail);
   }
+  if (code !== 0) note(`opencode exited ${code}${eventError ? ` after: ${eventError}` : ""}; keeping the final response`);
   fs.writeFileSync(meta.paths.gpt, `${finalText}\n`);
   fs.writeFileSync(
     meta.paths.gptUsage,
