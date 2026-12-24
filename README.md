@@ -13,9 +13,9 @@ ln -s ~/dev/skills/pr-tidy ~/.claude/skills/pr-tidy
 
 `/dual-review [pr | url | branch] [--base <ref>] [--working-tree] [--model <provider/model>] [--backend opencode|litellm] [--post] [--force]`
 
-Two independent code reviews — a Claude subagent and a GPT model — over a PR, a remote branch, or the current branch's diff, run concurrently and consolidated into one severity-calibrated review. Output is a Claude artifact; in PR mode the findings can also be posted as line comments. A run on new commits updates the same page and shows which findings are new, still open and closed.
+Two independent code reviews — a Claude subagent and a GPT model — over a PR, a remote branch, or the current branch's diff, run concurrently and consolidated into one severity-calibrated review. Output is a Claude artifact; in PR mode the findings can also be posted as line comments, with the report attached as a [pull request artifact](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/adding-artifacts-to-a-pull-request). The attached report leaves out the raw reviews and the dropped findings. A run on new commits updates the same page and shows which findings are new, still open and closed.
 
-Requires Node ≥ 22, `git` and an authenticated `gh`. The GitHub calls use the REST API only. The GPT review has two backends:
+Requires Node ≥ 22, `git` and an authenticated `gh`. The GitHub calls use the REST API only. Attaching the report also needs `gh extension install github/gh-pr-artifact`. The GPT review has two backends:
 
 - `opencode`: runs the opencode CLI with a non-Claude model. The skill uses it when `opencode` is on `PATH`.
 - `litellm`: calls a LiteLLM proxy through its OpenAI-compatible API and gives the model read-only tools to read and search the checkout. The skill uses it when opencode is not installed and `LITELLM_BASE_URL` is set. Set `LITELLM_API_KEY` too, unless a cloud network secret supplies the key.

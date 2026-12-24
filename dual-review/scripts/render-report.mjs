@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // dual-review — render findings.json into report.html (the artifact page).
 //
-//   render-report.mjs <cacheDir>                    write report.html and page/index.html, print the
-//                                                   title, description and any page to update
+//   render-report.mjs <cacheDir>                    write report.html, page/index.html and, for a PR,
+//                                                   pr-report.html; print the title, description
+//                                                   and any page to update
 //   render-report.mjs <cacheDir> --save-url <url>   record the published artifact URL
 
 import fs from "node:fs";
@@ -304,7 +305,9 @@ const usage = gptUsage
 const reviewers = `Claude${meta.claudeModel ? ` (${esc(meta.claudeModel)})` : ""} and ${mono(meta.gptModel)} via ${esc(meta.gptBackend ?? "opencode")}${gptSkipped ? " (skipped)" : esc(usage)}`;
 const rerun = `/dual-review${isPr ? ` ${meta.prNumber}` : meta.mode === "working-tree" ? " --working-tree" : ` ${meta.headRef}`} --force`;
 
-const content = `
+// The PR version leaves out the raw reviews and the dropped findings: PR readers get only the
+// consolidated result.
+const renderContent = ({ forPr }) => `
 <header>
   <p class="kicker">${kicker}</p>
   <h1>${heading}</h1>
@@ -320,32 +323,35 @@ ${emptyState}
 <h2>Context</h2>
 ${alreadyRaisedHtml}
 ${listDetails(`Closed since ${short(data.previousSha)}`, data.closed)}
-${listDetails("Dropped by the synthesis", data.dropped)}
-${rawReviews}
+${forPr ? "" : `${listDetails("Dropped by the synthesis", data.dropped)}\n${rawReviews}`}
 ${filesHtml}
 <footer class="foot">Reviewed by ${reviewers}.<br>Run <code>${esc(rerun)}</code> to refresh both reviews.</footer>
 `;
 
 // Replacer functions, because review text can contain replacement patterns such as $&.
-const html = template.replace("{{TITLE}}", () => esc(title)).replace("{{CONTENT}}", () => content);
+const renderHtml = (options) =>
+  template.replace("{{TITLE}}", () => esc(title)).replace("{{CONTENT}}", () => renderContent(options));
+const html = renderHtml({ forPr: false });
 fs.writeFileSync(meta.paths.report, html);
 
 // The same page as a complete document, for a publishing tool that does not add the skeleton.
-const page = path.join(meta.cacheDir, "page", "index.html");
-const headEnd = html.indexOf("</style>") + "</style>".length;
-const search = "Code review report. Lists findings by severity with their location, impact and fix, a merge verdict, and the full text of both model reviews.";
-fs.mkdirSync(path.dirname(page), { recursive: true });
-fs.writeFileSync(
-  page,
-  `<!DOCTYPE html>
+function completeDocument(source, extraHead = "") {
+  const headEnd = source.indexOf("</style>") + "</style>".length;
+  return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-${html.slice(0, headEnd).replace("</title>", () => `</title>\n<meta name="claude:search" content="${search}">`)}
+${source.slice(0, headEnd).replace("</title>", () => `</title>${extraHead}`)}
 </head>
-<body>${html.slice(headEnd)}</body>
+<body>${source.slice(headEnd)}</body>
 </html>
-`,
-);
+`;
+}
+
+const page = path.join(meta.cacheDir, "page", "index.html");
+const search = "Code review report. Lists findings by severity with their location, impact and fix, a merge verdict, and the full text of both model reviews.";
+fs.mkdirSync(path.dirname(page), { recursive: true });
+fs.writeFileSync(page, completeDocument(html, `\n<meta name="claude:search" content="${search}">`));
+if (isPr) fs.writeFileSync(path.join(meta.cacheDir, "pr-report.html"), completeDocument(renderHtml({ forPr: true })));
 console.log(JSON.stringify({ report: meta.paths.report, page, title, description, url: readState(meta.paths.state).url }, null, 2));

@@ -1,6 +1,6 @@
 ---
 name: dual-review
-description: Two independent code reviews — a Claude subagent and a GPT model, run through opencode or a LiteLLM proxy — over a PR, a remote branch, or the current branch's diff, run concurrently and synthesised into one calibrated review, published as an artifact and optionally posted to the PR as line comments. Triggers: "dual review", "review this PR with both models", "second-opinion review", "/dual-review 123".
+description: Two independent code reviews — a Claude subagent and a GPT model, run through opencode or a LiteLLM proxy — over a PR, a remote branch, or the current branch's diff, run concurrently and synthesised into one calibrated review, published as an artifact and optionally posted to the PR as line comments and a PR artifact. Triggers: "dual review", "review this PR with both models", "second-opinion review", "/dual-review 123".
 argument-hint: [pr-number|pr-url|branch|origin/branch] [--base <ref>] [--working-tree] [--model <provider/model>] [--backend opencode|litellm] [--claude-model opus|sonnet|haiku] [--post] [--pending] [--force]
 allowed-tools: Bash(node:*), Read, Agent, Artifact, mcp__claude-artifacts__publish_files, mcp__claude-artifacts__get_artifact, AskUserQuestion
 ---
@@ -91,16 +91,28 @@ In the terminal: the synthesis Summary paragraph, the severity and agreement cou
 
 ## 7. Post to the PR (PR mode only)
 
-Only when `meta.mode` is `"pr"` and there is at least one finding that is not already raised.
+Only when `meta.mode` is `"pr"`. Two things can go to the PR: a comment review with the findings, and the report as an artifact in the PR's **Artifacts** tab.
 
 - If `meta.post` is true: post without asking. Add `--submit` unless `meta.pending` is true.
-- Otherwise ask with `AskUserQuestion`: "Post N line comments and M unanchored findings to PR #n?" with options *Post and submit as a comment review* (recommended), *Post but leave the review pending*, *Skip*. Use the counts from `findings.mjs`. In a non-interactive session, skip.
+- Otherwise ask with `AskUserQuestion`, using the counts from `findings.mjs`. In a non-interactive session, skip this step.
+  - With at least one finding that is not already raised: "Post N line comments and M unanchored findings to PR #n?" with options *Submit a comment review and attach the report* (recommended), *Leave the review pending, without the report*, *Skip*.
+  - With none: "Attach the report to PR #n?" with options *Attach the report* and *Skip*.
+
+**Comment review** — only with at least one finding that is not already raised:
 
 ```
 node ${CLAUDE_SKILL_DIR}/scripts/post-review.mjs <cacheDir> [--submit]
 ```
 
-Relay its posted/failed counts. The review is always a `COMMENT` review — never approve or request changes on the author's behalf. Findings already posted by an earlier run at the same line are skipped automatically.
+Relay its posted/failed counts. The review is always a `COMMENT` review — never approve or request changes on the author's behalf. Findings already posted by an earlier run at the same line are skipped automatically. If it fails, do not attach the report.
+
+**PR artifact** — after the review is submitted, or alone when there is nothing to post. Never with a pending review (`meta.pending`, or the pending option): others could read the report before the review is submitted.
+
+```
+node ${CLAUDE_SKILL_DIR}/scripts/publish-pr-artifact.mjs <cacheDir>
+```
+
+It publishes `pr-report.html`, which leaves out the raw reviews and the dropped findings. Relay the link it prints. If it fails, relay the reason and continue; the review stands without it. Do not install the extension unless the user agrees.
 
 ## 8. Clean up
 
@@ -121,5 +133,7 @@ Removes the detached worktree if one was created for a PR or remote branch. Alwa
 - **Findings at wrong lines.** Reviewers are told to use the request's gutter numbers; a finding whose line is not part of the diff is carried in the review body instead of being posted inline, never silently dropped.
 - **Publishing refused: only files this session is allowed to read can be attached.** The session was started outside the reviewed repository. Run `/add-dir <repo>`, or start Claude Code inside the repository.
 - **Pending review already exists.** GitHub allows one pending review per person on a PR, and the REST API cannot add comments to it. Submit or delete it on GitHub, then post again.
+- **PR artifact not published.** It needs the GitHub CLI extension: `gh extension install github/gh-pr-artifact`.
+- **PR artifact published, but its link opens the PR overview and there is no Artifacts tab.** Pull request artifacts are in public preview. Each person who wants to see the tab enables **Pull Request Artifacts** under **Feature preview** in their GitHub profile menu. `gh pr-artifact list <pr> --commit all` shows what is published.
 - **Comparison with the previous run.** The page address and the findings of the last five runs are kept per PR or branch in `<git common dir>/dual-review/`, shared by all worktrees. Delete the target's file there to start fresh.
 - **Stale cache.** The cache key includes the head SHA (and base SHA for branch diffs), so new commits get a fresh directory automatically; `--force` reruns the models for the same commit.
